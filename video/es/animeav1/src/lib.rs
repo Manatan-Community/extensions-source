@@ -473,9 +473,9 @@ fn deferred_mirrors(mut candidates: Vec<PlayerMirror>) -> Vec<VideoStream> {
             .ok()
             .map_or(5, |url| match url.host_str() {
                 Some("player.zilla-networks.com") => 0,
-                Some("mp4upload.com" | "www.mp4upload.com") if mirror.language == "DUB" => 1,
-                Some("byselapuix.com") if mirror.language == "SUB" => 1,
-                Some("byselapuix.com" | "mp4upload.com" | "www.mp4upload.com") => 2,
+                // Prefer a direct file before opening a dynamic player frame.
+                Some("mp4upload.com" | "www.mp4upload.com") => 1,
+                Some("byselapuix.com") => 2,
                 Some("voe.sx" | "animeav1.uns.bio") => 3,
                 Some("streamtape.com") => 4,
                 _ => 5,
@@ -947,17 +947,22 @@ mod tests {
             mirror("DUB", "https://www.mp4upload.com/embed-current.html"),
             mirror("SUB", "https://byselapuix.com/e/current"),
             mirror("SUB", "https://byselapuix.com/e/current"),
+            mirror("SUB", "https://www.mp4upload.com/embed-sub.html"),
         ]);
-        assert_eq!(streams.len(), 4);
+        assert_eq!(streams.len(), 5);
         assert!(streams.iter().all(|stream| stream.url.is_empty()));
         assert_eq!(
             streams[0].extra["mirrorUrl"],
-            "https://byselapuix.com/e/current"
+            "https://www.mp4upload.com/embed-sub.html"
         );
         assert_eq!(streams[0].extra["audio"], "SUB");
-        assert_eq!(streams[2].extra["audio"], "DUB");
         assert_eq!(
-            streams[2].extra["mirrorUrl"],
+            streams[1].extra["mirrorUrl"],
+            "https://byselapuix.com/e/current"
+        );
+        assert_eq!(streams[3].extra["audio"], "DUB");
+        assert_eq!(
+            streams[3].extra["mirrorUrl"],
             "https://www.mp4upload.com/embed-current.html"
         );
     }

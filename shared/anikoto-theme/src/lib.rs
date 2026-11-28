@@ -3,7 +3,7 @@
 //! The upstream implementation is Apache-2.0. Android networking and the
 //! local playlist server is deliberately replaced with Manatan host calls.
 
-use std::{collections::BTreeMap, marker::PhantomData};
+use std::{collections::BTreeMap, marker::PhantomData, sync::OnceLock};
 
 mod delivery;
 
@@ -865,10 +865,11 @@ pub fn parse_episodes_json_for<C: AnikotoConfig>(
             .map(html::text)
             .filter(|value| !value.is_empty())
             .or_else(|| episode_title_from_tooltip(&title_attr));
+        let number_label = number_label(number);
+        let default_title = format!("Episode {number_label}");
         let episode_path = format!(
-            "{}/ep-{}",
-            strip_episode_suffix(Url::parse(anime_url).map_err(url_error)?.path()),
-            number_label(number)
+            "{}/ep-{number_label}",
+            strip_episode_suffix(Url::parse(anime_url).map_err(url_error)?.path())
         );
         let mut extra = BTreeMap::new();
         extra.insert("serverIds".into(), json!(ids));
@@ -901,14 +902,10 @@ pub fn parse_episodes_json_for<C: AnikotoConfig>(
             .or_else(|| episode_date_from_tooltip(&title_attr));
         entries.push(VideoEpisode {
             key: format!("{ids}&epurl={episode_path}"),
-            title: Some(
-                episode_title
-                    .filter(|value| value != &format!("Episode {}", number_label(number)))
-                    .map_or_else(
-                        || format!("Episode {}", number_label(number)),
-                        |value| format!("Episode {}: {value}", number_label(number)),
-                    ),
-            ),
+            title: Some(match episode_title {
+                Some(value) if value != default_title => format!("{default_title}: {value}"),
+                _ => default_title,
+            }),
             episode_number: Some(number),
             date_uploaded,
             url: Some(absolute_url(anime_url, &episode_path)?),
@@ -940,8 +937,12 @@ fn episode_title_from_tooltip(tooltip: &str) -> Option<String> {
 }
 
 fn episode_date_from_tooltip(tooltip: &str) -> Option<i64> {
-    let capture = Regex::new(r"Releas(?:e|ed):\s*(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2})")
-        .ok()?
+    static RELEASE_DATE: OnceLock<Regex> = OnceLock::new();
+    let capture = RELEASE_DATE
+        .get_or_init(|| {
+            Regex::new(r"Releas(?:e|ed):\s*(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2})")
+                .expect("valid episode release date pattern")
+        })
         .captures(tooltip)?
         .get(1)?
         .as_str();

@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use manatan_sdk::{
-    client::Client, CatalogItem, Error, FilterDefinition, ImageRequest, MediaTrack, OptionItem,
-    Paged, Result, UrlResolveResult, VideoEpisode, VideoSource, VideoStream,
+    client::{Client, Response},
+    CatalogItem, Error, FilterDefinition, ImageRequest, MediaTrack, OptionItem, Paged, Result,
+    UrlResolveResult, VideoEpisode, VideoSource, VideoStream,
 };
 use regex::Regex;
 use serde::de::DeserializeOwned;
@@ -93,7 +94,7 @@ impl AnimeOnsenSource {
         response.error_for_status()?.json()
     }
 
-    fn api_batch(&mut self, urls: &[String]) -> Result<Vec<manatan_sdk::client::Response>> {
+    fn api_batch(&mut self, urls: &[String]) -> Result<Vec<Result<Response>>> {
         for url in urls {
             validate_api_url(url)?;
         }
@@ -116,7 +117,7 @@ impl AnimeOnsenSource {
                         .max_body_bytes(8 * 1024 * 1024)
                 })
                 .collect();
-            let responses = Client::send_many(requests, 2);
+            let responses = Client::send_many(requests, 4);
             if attempt == 0
                 && responses.iter().any(|response| {
                     response
@@ -127,10 +128,10 @@ impl AnimeOnsenSource {
                 self.access_token = Some(self.fetch_access_token()?);
                 continue;
             }
-            return responses
+            return Ok(responses
                 .into_iter()
                 .map(|response| response?.error_for_status())
-                .collect();
+                .collect());
         }
         Err(Error::new("AnimeOnsen authorization failed"))
     }
@@ -184,14 +185,27 @@ impl AnimeOnsenSource {
         Ok(details)
     }
 
-    fn filter_safe_items(&mut self, items: Vec<ListItem>) -> Vec<CatalogItem> {
-        items
+    fn filter_safe_items(&mut self, items: Vec<ListItem>) -> Result<Vec<CatalogItem>> {
+        let (urls, valid_items): (Vec<_>, Vec<_>) = items
             .into_iter()
             .filter_map(|entry| {
-                let details = self.safe_details(&entry.content_id).ok()?;
-                Some(catalog_from_details(&details, Some(&entry)))
+                let id = validate_content_id(&entry.content_id).ok()?;
+                Some((format!("{API_URL}/content/{id}/extensive"), entry))
             })
-            .collect()
+            .unzip();
+        let mut catalog = Vec::new();
+        for (urls, items) in urls.chunks(30).zip(valid_items.chunks(30)) {
+            let responses = self.api_batch(urls)?;
+            catalog.extend(items.iter().zip(responses).filter_map(|(entry, response)| {
+                let details: Details = response.ok()?.json().ok()?;
+                if details.content_id != entry.content_id {
+                    return None;
+                }
+                ensure_safe_details(&details).ok()?;
+                Some(catalog_from_details(&details, Some(entry)))
+            }));
+        }
+        Ok(catalog)
     }
 
     fn index(&mut self, page: u32) -> Result<Paged<CatalogItem>> {
@@ -205,7 +219,7 @@ impl AnimeOnsenSource {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         Ok(Paged::new(
-            self.filter_safe_items(response.content),
+            self.filter_safe_items(response.content)?,
             has_next_page,
         ))
     }
@@ -257,7 +271,7 @@ impl VideoSource for AnimeOnsenSource {
                 let mut responses = self.api_batch(&urls)?.into_iter();
                 let details: Details = responses
                     .next()
-                    .ok_or_else(|| Error::new("AnimeOnsen did not return details"))?
+                    .ok_or_else(|| Error::new("AnimeOnsen did not return details"))??
                     .json()?;
                 ensure_safe_details(&details)?;
                 if details.content_id != id {
@@ -265,7 +279,7 @@ impl VideoSource for AnimeOnsenSource {
                 }
                 let episodes = responses
                     .next()
-                    .ok_or_else(|| Error::new("AnimeOnsen did not return episodes"))?
+                    .ok_or_else(|| Error::new("AnimeOnsen did not return episodes"))??
                     .json()?;
                 Ok(Some(CatalogRefresh {
                     item: Some(catalog_from_details(&details, None)),
@@ -284,7 +298,7 @@ impl VideoSource for AnimeOnsenSource {
             if let Some(genre) = selected_genre(filters) {
                 let response: GenreResponse =
                     self.api_json(&format!("{API_URL}/content/index/genre/{genre}"))?;
-                return Ok(Paged::new(self.filter_safe_items(response.result), false));
+                return Ok(Paged::new(self.filter_safe_items(response.result)?, false));
             }
             return self.index(page.max(1));
         }
@@ -292,7 +306,7 @@ impl VideoSource for AnimeOnsenSource {
             return Ok(Paged::default());
         }
         let entries = self.search_items(query.trim())?;
-        Ok(Paged::new(self.filter_safe_items(entries), false))
+        Ok(Paged::new(self.filter_safe_items(entries)?, false))
     }
 
     fn filters(&mut self) -> Result<Vec<FilterDefinition>> {
