@@ -2,8 +2,8 @@
   "schemaVersion": 2,
   "id": "soraraw",
   "name": "SoraRaw",
-  "version": "1.0.7",
-  "versionCode": 8,
+  "version": "1.0.8",
+  "versionCode": 9,
   "apiVersion": 2,
   "wasm": "extension.wasm",
   "contentType": "manga",
@@ -22,6 +22,7 @@
     "network": {
       "allow": [
         "https://soraraw.com",
+        "https://challenges.cloudflare.com",
         "https://i.mangaraw.lat",
         "https://api.mangarawgo.site",
         "https://lh1.rawcontent.top",
@@ -30,8 +31,8 @@
         "https://lh4.rawcontent.top"
       ]
     },
-    "cookies": false,
-    "webview": false,
+    "cookies": true,
+    "webview": true,
     "storage": false,
     "assets": false,
     "services": ["image.raster.v1"],

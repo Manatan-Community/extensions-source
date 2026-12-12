@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use base64::{engine::general_purpose, Engine};
 use chrono::DateTime;
 use manatan_sdk::{
-    client::{Client, BROWSER_USER_AGENT},
+    client::{Client, Response, BROWSER_USER_AGENT},
     context, CatalogItem, Error, FilterDefinition, ImageRequest, MangaChapter, MangaPage,
     MangaSource, OptionItem, PageContent, Paged, PreferenceDefinition, ProcessedImage, Result,
     UrlResolveResult,
@@ -16,6 +16,7 @@ use url::Url;
 const BASE_URL: &str = "https://soraraw.com";
 const COVER_BASE_URL: &str = "https://i.mangaraw.lat";
 mod reader;
+mod site;
 const IMAGE_DOMAIN: &str = "rawcontent.top";
 const IMAGE_MANIFEST_KEY: &[u8] = b"/fuCkYou!!!";
 const LANGUAGE: &str = "ja";
@@ -25,27 +26,23 @@ const MAX_DATASET_PAGE_BYTES: u64 = 4 * 1024 * 1024;
 
 pub struct SoraRawSource {
     client: Client,
-    dataset: Option<Vec<DatasetManga>>,
 }
 
 impl Default for SoraRawSource {
     fn default() -> Self {
         Self {
             client: Client::browser().header("Referer", format!("{BASE_URL}/")),
-            dataset: None,
         }
     }
 }
 
 impl SoraRawSource {
     fn text(&self, url: &str, max_body_bytes: u64) -> Result<String> {
-        self.client
-            .get(url)
-            .max_body_bytes(max_body_bytes)
-            .send()?
-            .error_for_status()?
-            .text()
-            .map(ToOwned::to_owned)
+        let response = self.client.get(url).max_body_bytes(max_body_bytes).send()?;
+        match direct_site_response(response)? {
+            Some(response) => response.text().map(ToOwned::to_owned),
+            None => site::text(url, max_body_bytes),
+        }
     }
 
     fn next_data(&self, url: &str) -> Result<Value> {
@@ -82,30 +79,38 @@ impl SoraRawSource {
         Ok(group_genres(genres, show_adult))
     }
 
-    fn dataset(&mut self) -> Result<&[DatasetManga]> {
-        if self.dataset.is_none() {
-            let pages = self.json("config.json")?["m"]
-                .as_u64()
-                .filter(|count| (1..=u64::from(MAX_DATASET_PAGES)).contains(count))
-                .ok_or_else(|| Error::new("SoraRaw returned an invalid catalog page count"))?
-                as u32;
-            let mut entries = Vec::new();
-            for first in (1..=pages).step_by(DATASET_BATCH_SIZE as usize) {
-                let requests = (first..=(first + DATASET_BATCH_SIZE - 1).min(pages))
-                    .map(|page| {
-                        self.client
-                            .get(format!("{BASE_URL}/mangas_{page}.json"))
-                            .max_body_bytes(MAX_DATASET_PAGE_BYTES)
-                    })
-                    .collect();
-                for response in Client::send_many(requests, DATASET_BATCH_SIZE as u16) {
-                    let page: DatasetPage = response?.error_for_status()?.json()?;
-                    entries.extend(page.list);
-                }
+    fn direct_search_dataset(&self) -> Result<Option<Vec<DatasetManga>>> {
+        let request = self
+            .client
+            .get(format!("{BASE_URL}/config.json"))
+            .max_body_bytes(2_000_000);
+        let Some(config) = direct_site_response(request.send()?)? else {
+            return Ok(None);
+        };
+        let config: Value = config.json()?;
+        let pages = config["m"]
+            .as_u64()
+            .filter(|count| (1..=u64::from(MAX_DATASET_PAGES)).contains(count))
+            .ok_or_else(|| Error::new("SoraRaw returned an invalid catalog page count"))?
+            as u32;
+        let mut entries = Vec::new();
+        for first in (1..=pages).step_by(DATASET_BATCH_SIZE as usize) {
+            let requests = (first..=(first + DATASET_BATCH_SIZE - 1).min(pages))
+                .map(|page| {
+                    self.client
+                        .get(format!("{BASE_URL}/mangas_{page}.json"))
+                        .max_body_bytes(MAX_DATASET_PAGE_BYTES)
+                })
+                .collect();
+            for response in Client::send_many(requests, DATASET_BATCH_SIZE as u16) {
+                let Some(response) = direct_site_response(response?)? else {
+                    return Ok(None);
+                };
+                let page: DatasetPage = response.json()?;
+                entries.extend(page.list);
             }
-            self.dataset = Some(entries);
         }
-        Ok(self.dataset.as_deref().unwrap_or_default())
+        Ok(Some(entries))
     }
 
     fn search_catalog(
@@ -136,12 +141,11 @@ impl SoraRawSource {
         if page > 1 {
             return Ok(Paged::new(Vec::new(), false));
         }
-        Ok(search_entries(
-            self.dataset()?,
-            query,
-            genre.as_ref(),
-            show_adult,
-        ))
+        let dataset = match self.direct_search_dataset()? {
+            Some(dataset) => dataset,
+            None => site::search(query)?,
+        };
+        Ok(search_entries(&dataset, query, genre.as_ref(), show_adult))
     }
 }
 
@@ -371,6 +375,19 @@ struct PageRecord {
     id: Option<u64>,
     order: f64,
     b: Option<String>,
+}
+
+fn direct_site_response(response: Response) -> Result<Option<Response>> {
+    if matches!(response.status(), 403 | 503)
+        && response
+            .header("cf-mitigated")
+            .is_some_and(|value| value.eq_ignore_ascii_case("challenge"))
+    {
+        // The host's generic recovery serializes the rendered DOM. SoraRaw
+        // needs the original response bytes for both HTML and UTF-8 JSON.
+        return Ok(None);
+    }
+    response.error_for_status().map(Some)
 }
 
 fn parse_next_data(html: &str) -> Result<Value> {
@@ -1132,7 +1149,8 @@ mod tests {
         assert_eq!(manifest["id"], "soraraw");
         assert_eq!(manifest["contentType"], "manga");
         assert_eq!(manifest["license"], "Apache-2.0");
-        assert_eq!(manifest["permissions"]["webview"], false);
+        assert_eq!(manifest["permissions"]["webview"], true);
+        assert_eq!(manifest["permissions"]["cookies"], true);
         assert_eq!(manifest["permissions"]["javascript"], false);
         let icon = include_bytes!("../assets/icon.png");
         let digest = format!("{:x}", Sha256::digest(icon));
