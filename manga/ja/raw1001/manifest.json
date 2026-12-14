@@ -2,8 +2,8 @@
   "schemaVersion": 2,
   "id": "raw1001",
   "name": "Raw1001",
-  "version": "1.0.3",
-  "versionCode": 4,
+  "version": "1.0.4",
+  "versionCode": 5,
   "apiVersion": 2,
   "wasm": "extension.wasm",
   "contentType": "manga",
@@ -23,6 +23,7 @@
       "allow": [
         "https://raw1001.net",
         "https://sg.cdnkk.top",
+        "https://cdn.cdnkk.top",
         "https://mgraw1111.wordpress.com"
       ]
     },

@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 [dependencies]
 chrono.workspace = true
 manatan-sdk.workspace = true
+percent-encoding = "2"
 scraper.workspace = true
 serde_json.workspace = true
 url.workspace = true

@@ -6,6 +6,7 @@ use manatan_sdk::{
     runtime, CatalogItem, Error, FilterDefinition, ImageRequest, MangaChapter, MangaPage,
     MangaSource, OptionItem, PageContent, Paged, Result, UrlResolveResult,
 };
+use percent_encoding::percent_decode_str;
 use scraper::{ElementRef, Html, Selector};
 use serde_json::{json, Value};
 use url::Url;
@@ -45,11 +46,11 @@ impl Manga3asqSource {
         Ok(Html::parse_document(response.text()?))
     }
 
-    fn chapter_document(&self, item_url: &str) -> Result<Html> {
-        let endpoint = format!("{}/ajax/chapters", item_url.trim_end_matches('/'));
+    fn chapter_document(&self, item_url: &str, page: u32) -> Result<Html> {
+        let endpoint = chapter_list_url(item_url, page)?;
         let response = self
             .client
-            .post(endpoint)
+            .post(endpoint.as_str())
             .cookies_for(item_url)
             .header("Referer", item_url)
             .header("X-Requested-With", "XMLHttpRequest")
@@ -114,11 +115,10 @@ impl MangaSource for Manga3asqSource {
     fn chapters(&mut self, item: CatalogItem) -> Result<Vec<MangaChapter>> {
         let slug = item_slug(item.url.as_deref().unwrap_or(&item.key))
             .ok_or_else(|| Error::new("3asq item has no manga slug"))?;
-        parse_chapters_at(
-            &self.chapter_document(&item_url(&slug))?,
-            &slug,
-            runtime::now_millis(),
-        )
+        let url = item_url(&slug);
+        load_chapter_list(&slug, runtime::now_millis(), |page| {
+            self.chapter_document(&url, page)
+        })
     }
 
     fn pages(&mut self, item: CatalogItem, chapter: MangaChapter) -> Result<Vec<MangaPage>> {
@@ -179,7 +179,7 @@ impl MangaSource for Manga3asqSource {
             result.chapter_key = Some(chapter_key.clone());
             result.manga_chapter = Some(MangaChapter {
                 key: chapter_key.clone(),
-                chapter_number: number_in_text(&chapter_key),
+                chapter_number: chapter_number_from_key(&chapter_key),
                 language: Some(LANGUAGE.to_owned()),
                 url: Some(chapter_url),
                 ..MangaChapter::default()
@@ -323,6 +323,60 @@ fn parse_details(document: &Html, slug: &str, url: &str) -> Result<CatalogItem> 
     })
 }
 
+fn chapter_list_url(item_url: &str, page: u32) -> Result<Url> {
+    let endpoint = format!("{}/ajax/chapters", item_url.trim_end_matches('/'));
+    let mut url = Url::parse(&endpoint).map_err(url_error)?;
+    if page > 1 {
+        url.query_pairs_mut().append_pair("t", &page.to_string());
+    }
+    Ok(url)
+}
+
+fn load_chapter_list(
+    slug: &str,
+    now_millis: i64,
+    mut fetch: impl FnMut(u32) -> Result<Html>,
+) -> Result<Vec<MangaChapter>> {
+    let active_page = select(".pagination .current")?;
+    let page_link = select(".pagination a[data-page]")?;
+    let mut page = 1;
+    let mut seen = BTreeSet::new();
+    let mut chapters = Vec::new();
+
+    loop {
+        let document = fetch(page)?;
+        let active = document
+            .select(&active_page)
+            .next()
+            .and_then(|element| element_text(element).parse::<u32>().ok());
+        if active.is_some_and(|active| active != page) || (page > 1 && active.is_none()) {
+            return Err(Error::new(format!(
+                "3asq returned the wrong chapter list page for page {page}"
+            )));
+        }
+        chapters.extend(
+            parse_chapters_at(&document, slug, now_millis)?
+                .into_iter()
+                .filter(|chapter| seen.insert(chapter.key.clone())),
+        );
+
+        let next = document
+            .select(&page_link)
+            .filter_map(|element| attr(element, "data-page")?.parse::<u32>().ok())
+            .filter(|number| *number > page)
+            .min();
+        let Some(next) = next else {
+            return Ok(chapters);
+        };
+        if page.checked_add(1) != Some(next) {
+            return Err(Error::new(format!(
+                "3asq chapter list skipped from page {page} to {next}"
+            )));
+        }
+        page = next;
+    }
+}
+
 fn parse_chapters_at(document: &Html, slug: &str, now_millis: i64) -> Result<Vec<MangaChapter>> {
     let chapter_selector = select("li.wp-manga-chapter")?;
     let anchor_selector = select("a")?;
@@ -352,7 +406,7 @@ fn parse_chapters_at(document: &Html, slug: &str, now_millis: i64) -> Result<Vec
         chapters.push(MangaChapter {
             key: key.clone(),
             title: (!name.is_empty()).then_some(name.clone()),
-            chapter_number: number_in_text(&name).or_else(|| number_in_text(&key)),
+            chapter_number: number_in_text(&name).or_else(|| chapter_number_from_key(&key)),
             date_uploaded,
             language: Some(LANGUAGE.to_owned()),
             url: canonical_chapter_url(slug, &key),
@@ -742,6 +796,11 @@ fn first_integer(value: &str) -> Option<u32> {
         .and_then(|part| part.parse().ok())
 }
 
+fn chapter_number_from_key(key: &str) -> Option<f32> {
+    let decoded = percent_decode_str(key).decode_utf8().ok()?;
+    number_in_text(&decoded)
+}
+
 fn number_in_text(value: &str) -> Option<f32> {
     let normalized = normalize_arabic_digits(value);
     let start = normalized.find(|character: char| character.is_ascii_digit())?;
@@ -965,6 +1024,44 @@ mod tests {
         assert_eq!(
             chapters[1].url.as_deref(),
             Some("https://3asq.online/manga/kingdom-2/883/")
+        );
+    }
+
+    #[test]
+    fn follows_ajax_pagination_and_preserves_chapter_keys_and_order() {
+        let encoded = "%d9%88%d9%86-%d8%b4%d9%88%d8%aa";
+        let docs = [
+            r#"<ul><li class="wp-manga-chapter"><a href="/manga/series/2/">الفصل ٢</a></li></ul>
+                <div class="pagination"><span class="current">1</span><a href="/?t=2" data-page="2">2</a></div>"#.to_owned(),
+            format!(r#"<ul>
+                <li class="wp-manga-chapter"><a href="/manga/series/2/">الفصل ٢</a></li>
+                <li class="wp-manga-chapter"><a href="/manga/series/%D9%A1/">الفصل</a></li>
+                <li class="wp-manga-chapter"><a href="/manga/series/{encoded}/">ون شوت</a></li>
+                </ul><div class="pagination"><a data-page="1">1</a><span class="current">2</span></div>"#),
+        ];
+        let mut visited = Vec::new();
+        let chapters = load_chapter_list("series", 0, |page| {
+            visited.push(chapter_list_url(&item_url("series"), page)?.to_string());
+            Ok(Html::parse_document(&docs[(page - 1) as usize]))
+        })
+        .unwrap();
+        assert_eq!(
+            visited,
+            [
+                "https://3asq.online/manga/series/ajax/chapters",
+                "https://3asq.online/manga/series/ajax/chapters?t=2",
+            ]
+        );
+        assert_eq!(chapters.len(), 3);
+        assert_eq!(chapters[0].chapter_number, Some(2.0));
+        assert_eq!(chapters[1].chapter_number, Some(1.0));
+        assert_eq!(chapters[2].key, encoded);
+        assert_eq!(chapters[2].chapter_number, None);
+
+        let result = load_chapter_list("series", 0, |_| Ok(Html::parse_document(&docs[0])));
+        assert!(
+            result.is_err(),
+            "a repeated upstream page must not return a partial list"
         );
     }
 

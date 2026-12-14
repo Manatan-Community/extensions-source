@@ -2,8 +2,8 @@
   "schemaVersion": 2,
   "id": "rawkuma",
   "name": "Rawkuma",
-  "version": "1.0.7",
-  "versionCode": 8,
+  "version": "1.0.8",
+  "versionCode": 9,
   "apiVersion": 2,
   "wasm": "extension.wasm",
   "contentType": "manga",
@@ -32,7 +32,8 @@
     "webview": true,
     "storage": false,
     "assets": false,
-    "javascript": false
+    "javascript": false,
+    "services": ["html.select.v1"]
   },
   "assets": [
     {

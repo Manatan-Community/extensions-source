@@ -111,9 +111,11 @@ pub fn query_string(filters: &Value, allowed: &[&str]) -> String {
 }
 
 pub fn extract_number(value: &str) -> Option<f32> {
-    let regex =
+    static NUMBER: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let regex = NUMBER.get_or_init(|| {
         Regex::new(r"(?i)(?:chapter|ch\.?|episode|ep\.?|volume|vol\.?)?\s*(-?\d+(?:\.\d+)?)")
-            .expect("number regex is valid");
+            .expect("number regex is valid")
+    });
     regex
         .captures(value)
         .and_then(|captures| captures.get(1))

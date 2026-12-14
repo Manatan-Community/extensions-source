@@ -347,6 +347,9 @@ impl<C: NatsuIdMangaConfig> MangaSource for NatsuIdMangaSource<C> {
         let chapter_page = self.config.chapter_list_page_value();
         let url = chapter_list_url(&self.base_url(), &manga_id, chapter_page)?;
         let (body, _) = self.get_text(&url)?;
+        if let Some(chapters) = native_chapters(&body, &item_url, &self.config) {
+            return Ok(chapters);
+        }
         parse_chapters_html(
             &html::document(&body),
             &item_url,
@@ -757,6 +760,70 @@ pub fn listing_has_next_page(document: &Html) -> Result<bool> {
         .any(|button| button.select(&svg_selector).next().is_some()))
 }
 
+fn native_chapters<C: NatsuIdMangaConfig>(
+    body: &str,
+    base: &str,
+    config: &C,
+) -> Option<Vec<MangaChapter>> {
+    if !cfg!(target_arch = "wasm32") || !html::native_selection_available() {
+        return None;
+    }
+
+    use html::{SelectField, SelectQuery, SelectRequest, SelectValue};
+
+    const MATCH_LIMIT: u32 = 4_096;
+    let request = SelectRequest {
+        queries: vec![
+            SelectQuery::new("chapters", config.chapter_anchor_selector())
+                .limit(MATCH_LIMIT)
+                .field(SelectField::new("time", SelectValue::Text).within("time"))
+                .field(SelectField::new(
+                    "href",
+                    SelectValue::Attribute {
+                        name: "href".into(),
+                    },
+                ))
+                .field(
+                    SelectField::new("title", SelectValue::Text)
+                        .within(config.chapter_title_selector()),
+                )
+                .field(
+                    SelectField::new(
+                        "date",
+                        SelectValue::Attribute {
+                            name: config.chapter_date_attribute().into(),
+                        },
+                    )
+                    .within(config.chapter_date_selector()),
+                ),
+        ],
+        ..SelectRequest::default()
+    };
+    let mut response = html::select(&request, body.as_bytes()).ok()?;
+    let rows = response.results.remove("chapters")?;
+    // The host caps its results. Use the portable parser if it might have truncated the list.
+    if rows.len() >= MATCH_LIMIT as usize {
+        return None;
+    }
+    rows.iter()
+        .filter(|row| selected_field(row, "time").is_some())
+        .map(|row| {
+            chapter_from_fields(
+                base,
+                C::LANG,
+                selected_field(row, "href"),
+                selected_field(row, "title"),
+                selected_field(row, "date"),
+            )
+        })
+        .collect::<Result<Vec<_>>>()
+        .ok()
+}
+
+fn selected_field<'a>(row: &'a BTreeMap<String, Option<String>>, key: &str) -> Option<&'a str> {
+    row.get(key).and_then(Option::as_deref)
+}
+
 pub fn parse_chapters_html(
     document: &Html,
     base: &str,
@@ -775,33 +842,44 @@ pub fn parse_chapters_html(
         .select(&anchor_selector)
         .filter(|anchor| anchor.select(&time_selector).next().is_some())
         .map(|anchor| {
-            let href = attribute(anchor, "href")
-                .ok_or_else(|| Error::new("NatsuId chapter entry had no href"))?;
-            let title = anchor
-                .select(&title_selector)
-                .next()
-                .map(text)
-                .map(|value| normalize_space(&value))
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| Error::new("NatsuId chapter entry had no title"))?;
-            let mut url = Url::parse(&absolute_url(base, &href)?).map_err(url_error)?;
-            url.set_query(Some("style=list"));
-            let date_uploaded = anchor
+            let href = anchor.value().attr("href");
+            let title = anchor.select(&title_selector).next().map(text);
+            let date = anchor
                 .select(&date_selector)
                 .next()
-                .and_then(|element| attribute(element, date_attribute))
-                .and_then(|value| parse_rfc3339(&value));
-            Ok(MangaChapter {
-                key: path_key(base, url.as_str())?,
-                title: Some(title.clone()),
-                chapter_number: extract_number(&title),
-                date_uploaded,
-                language: Some(lang.to_owned()),
-                url: Some(url.to_string()),
-                ..MangaChapter::default()
-            })
+                .and_then(|element| element.value().attr(date_attribute));
+            chapter_from_fields(base, lang, href, title.as_deref(), date)
         })
         .collect()
+}
+
+fn chapter_from_fields(
+    base: &str,
+    lang: &str,
+    href: Option<&str>,
+    title: Option<&str>,
+    date: Option<&str>,
+) -> Result<MangaChapter> {
+    let href = href
+        .map(str::trim)
+        .filter(|href| !href.is_empty())
+        .ok_or_else(|| Error::new("NatsuId chapter entry had no href"))?;
+    let title = title
+        .map(normalize_space)
+        .filter(|title| !title.is_empty())
+        .ok_or_else(|| Error::new("NatsuId chapter entry had no title"))?;
+    let mut url = Url::parse(&absolute_url(base, href)?).map_err(url_error)?;
+    url.set_query(Some("style=list"));
+    let chapter_number = extract_number(&title);
+    Ok(MangaChapter {
+        key: path_key(base, url.as_str())?,
+        title: Some(title),
+        chapter_number,
+        date_uploaded: date.and_then(|value| parse_rfc3339(value.trim())),
+        language: Some(lang.to_owned()),
+        url: Some(url.to_string()),
+        ..MangaChapter::default()
+    })
 }
 
 pub fn parse_pages_html(
