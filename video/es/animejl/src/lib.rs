@@ -69,16 +69,29 @@ impl AnimeJl {
         parse_catalog(&self.html(url.as_str())?, page.max(1))
     }
 
-    fn okru_stream(&self, embed_url: &str, episode_url: &str) -> Result<VideoStream> {
+    fn okru_streams(&self, embed_url: &str, episode_url: &str) -> Result<Vec<VideoStream>> {
         validate_player_url(embed_url)?;
         let body = self.remote_html(embed_url, episode_url)?;
-        parse_okru_stream(&body, embed_url)
+        let master = parse_okru_stream(&body, embed_url)?;
+        let response = Client::browser()
+            .get(&master.url)
+            .header("Referer", embed_url)
+            .header("User-Agent", BROWSER_USER_AGENT)
+            .timeout_ms(12000)
+            .max_body_bytes(2 * 1024 * 1024)
+            .send()?
+            .error_for_status()?;
+        let variants = okru_variants(&master, response.final_url(), response.text()?)?;
+        if variants.is_empty() {
+            return Ok(vec![master]);
+        }
+        Ok(variants)
     }
 
-    fn sendvid_stream(&self, embed_url: &str, episode_url: &str) -> Result<VideoStream> {
+    fn embedded_mp4_stream(&self, embed_url: &str, episode_url: &str) -> Result<VideoStream> {
         validate_player_url(embed_url)?;
         let body = self.remote_html(embed_url, episode_url)?;
-        let stream = parse_sendvid_stream(&body, embed_url)?;
+        let stream = parse_embedded_mp4_stream(&body, embed_url)?;
         ensure_full_length(&stream.url, embed_url)?;
         Ok(stream)
     }
@@ -107,6 +120,26 @@ impl AnimeJl {
             .send()?
             .error_for_status()?;
         parse_vidhide_streams(response.text()?, response.final_url())
+    }
+
+    fn uqload_streams(&self, embed: &str, episode: &str) -> Result<Vec<VideoStream>> {
+        validate_player_url(embed)?;
+        let response = Client::browser()
+            .get(embed)
+            .header("Referer", episode)
+            .header("User-Agent", BROWSER_USER_AGENT)
+            .timeout_ms(12000)
+            .max_body_bytes(4 * 1024 * 1024)
+            .send()?
+            .error_for_status()?;
+        let html = response.text()?;
+        if html.contains("File is no longer available") {
+            return Err(Error::new("UQload file removed"));
+        }
+        if let Some(stream) = parse_uqload(html, response.final_url()) {
+            return Ok(vec![stream]);
+        }
+        self.capture_player(embed, episode)
     }
 
     fn capture_player(&self, embed_url: &str, episode_url: &str) -> Result<Vec<VideoStream>> {
@@ -234,8 +267,8 @@ impl VideoSource for AnimeJl {
                 }
                 "bysezoxexe.com" => byse_response(candidate, &episode_url, BROWSER_USER_AGENT)
                     .and_then(|response| captured_streams(&response, &response.final_url)),
-                "sendvid.com" | "www.sendvid.com" => self
-                    .sendvid_stream(candidate, &episode_url)
+                "sendvid.com" | "www.sendvid.com" | "www.4shared.com" => self
+                    .embedded_mp4_stream(candidate, &episode_url)
                     .map(|stream| vec![stream]),
                 "streamtape.com" => self
                     .streamtape_stream(candidate, &episode_url)
@@ -243,26 +276,37 @@ impl VideoSource for AnimeJl {
                 "mp4upload.com" | "www.mp4upload.com" => self
                     .mp4upload_stream(candidate, &episode_url)
                     .map(|stream| vec![stream]),
-                "ok.ru" | "www.ok.ru" => self
-                    .okru_stream(candidate, &episode_url)
-                    .map(|stream| vec![stream]),
+                "ok.ru" | "www.ok.ru" => {
+                    retry_transport(|| self.okru_streams(candidate, &episode_url))
+                }
+                host if host.starts_with("uqload.") => {
+                    retry_transport(|| self.uqload_streams(candidate, &episode_url))
+                }
                 _ => self.capture_player(candidate, &episode_url),
             };
             match result {
                 Ok(streams) if !streams.is_empty() => {
+                    // A master lists alternative encodes of the same video.
+                    // Probe in quality order until one works, then offer the remaining choices.
                     let mut valid = Vec::new();
                     for mut stream in streams {
-                        match verify_stream(&stream) {
-                            Ok(()) => {
-                                stream.name = Some(format!(
-                                    "{} · {}",
-                                    edition_label(&item.title),
-                                    stream.name.as_deref().unwrap_or("AnimeJL")
-                                ));
-                                valid.push(stream);
+                        let variant = stream.quality.is_some()
+                            && matches!(host.as_str(), "ok.ru" | "www.ok.ru");
+                        if !variant || valid.is_empty() {
+                            if let Err(error) = verify_stream(&stream) {
+                                errors.push(format!("{host}: {error}"));
+                                continue;
                             }
-                            Err(error) => errors.push(format!("{host}: {error}")),
                         }
+                        if variant {
+                            stream.preferred = valid.is_empty();
+                        }
+                        stream.name = Some(format!(
+                            "{} · {}",
+                            edition_label(&item.title),
+                            stream.name.as_deref().unwrap_or("AnimeJL")
+                        ));
+                        valid.push(stream);
                     }
                     if !valid.is_empty() {
                         return Ok(valid);
@@ -276,6 +320,31 @@ impl VideoSource for AnimeJl {
             "AnimeJL playback mirrors failed: {}",
             errors.join("; ")
         )))
+    }
+
+    fn handle_url(&mut self, candidate: &str) -> Result<Option<manatan_sdk::UrlResolveResult>> {
+        let Some((key, episode)) = parse_link(candidate) else {
+            return Ok(None);
+        };
+        let url = item_url(&key)?;
+        let html = self.html(&url)?;
+        let video_episode = if let Some(target) = episode {
+            let Some(found) = parse_episodes(&html, &key)?
+                .into_iter()
+                .find(|ep| ep.key == target)
+            else {
+                return Ok(None);
+            };
+            Some(found)
+        } else {
+            None
+        };
+        Ok(Some(manatan_sdk::UrlResolveResult {
+            item: Some(parse_details(&html, &key, &url)?),
+            episode_key: video_episode.as_ref().map(|ep| ep.key.clone()),
+            video_episode,
+            ..Default::default()
+        }))
     }
 
     fn item_url(&mut self, item: &CatalogItem) -> Result<Option<String>> {
@@ -298,6 +367,14 @@ fn parse_catalog(html: &str, page: u32) -> Result<Paged<CatalogItem>> {
     let title = selector("h3.Title")?;
     let image = selector("div.Image figure img")?;
     if document.select(&cards).next().is_none() {
+        if document
+            .select(&selector("ul.ListAnimes h2")?)
+            .any(|heading| {
+                clean(&heading.text().collect::<String>()).contains("no se han agregado")
+            })
+        {
+            return Ok(Paged::new(Vec::new(), false));
+        }
         return Err(Error::new("AnimeJL returned an unsupported catalog page"));
     }
     let mut items = Vec::new();
@@ -368,13 +445,14 @@ fn parse_details(html: &str, key: &str, url: &str) -> Result<CatalogItem> {
 }
 
 fn parse_episodes(html: &str, item_key: &str) -> Result<Vec<VideoEpisode>> {
-    let payload = Regex::new(r#"var\s+episodes\s*=\s*\[(.*?)\];"#)
+    let payload = Regex::new(r#"(?s)var\s+episodes\s*=\s*\[(.*?)\];"#)
         .map_err(regex_error)?
         .captures(html)
         .and_then(|capture| capture.get(1))
         .map(|value| value.as_str())
         .ok_or_else(|| Error::new("AnimeJL episode registry was not found"))?;
-    let record = Regex::new(r#"\[([0-9]+(?:\.[0-9]+)?),\"([^\"]+)\""#).map_err(regex_error)?;
+    let record =
+        Regex::new(r#"\[\s*([0-9]+(?:\.[0-9]+)?)\s*,\s*"([^"]+)""#).map_err(regex_error)?;
     let mut episodes = Vec::new();
     for capture in record.captures_iter(payload) {
         let Some(number) = capture.get(1).and_then(|value| value.as_str().parse().ok()) else {
@@ -383,13 +461,17 @@ fn parse_episodes(html: &str, item_key: &str) -> Result<Vec<VideoEpisode>> {
         let Some(slug) = capture.get(2).map(|value| value.as_str()) else {
             continue;
         };
-        if slug.contains('/') || !slug.starts_with("episodio-") {
+        if !valid_slug(slug) {
             continue;
         }
         let key = format!("{}/{}", item_key.trim_end_matches('/'), slug);
         episodes.push(VideoEpisode {
             key: key.clone(),
-            title: Some(format!("Episode {number}")),
+            title: Some(if slug.starts_with("episodio-") {
+                format!("Episode {number}")
+            } else {
+                slug.replace('-', " ")
+            }),
             episode_number: Some(number),
             url: Some(format!("{BASE_URL}{key}")),
             language: Some("es".to_string()),
@@ -466,6 +548,94 @@ fn parse_vidhide_streams(html: &str, referer: &str) -> Result<Vec<VideoStream>> 
         return Err(Error::new("VidHide did not publish supported HLS sources"));
     }
     Ok(streams)
+}
+
+// Only replay idempotent player lookups on a failed transport. A server
+// response (including 404), policy denial or parse error goes to the next mirror.
+fn retry_transport<T>(mut request: impl FnMut() -> Result<T>) -> Result<T> {
+    match request() {
+        Err(error) if error.message.contains("error sending request for url") => request(),
+        result => result,
+    }
+}
+
+fn parse_uqload(html: &str, referer: &str) -> Option<VideoStream> {
+    let script = unpack_player(html).ok()?;
+    uqload_source(&script, referer)
+}
+
+fn uqload_source(script: &str, referer: &str) -> Option<VideoStream> {
+    let source = Regex::new(r#"sources\s*:\s*\[\s*\{\s*file\s*:\s*"([^"]+)""#).ok()?;
+    let url = Url::parse(&source.captures(script)?[1]).ok()?;
+    if url.scheme() != "https"
+        || !url.host_str()?.ends_with(".uqload.vc")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let is_hls = url.path().ends_with(".m3u8");
+    if !is_hls && !url.path().ends_with(".mp4") {
+        return None;
+    }
+    Some(VideoStream {
+        url: url.to_string(),
+        name: Some("AnimeJL UQload".into()),
+        format: Some(if is_hls { "hls" } else { "mp4" }.into()),
+        is_hls,
+        requires_proxy: true,
+        preferred: true,
+        initialized: true,
+        headers: [
+            ("Referer".into(), referer.into()),
+            ("User-Agent".into(), BROWSER_USER_AGENT.into()),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    })
+}
+
+fn okru_variants(master: &VideoStream, base: &str, playlist: &str) -> Result<Vec<VideoStream>> {
+    if playlist.contains("#EXT-X-MEDIA:") {
+        return Ok(Vec::new());
+    }
+    let base = Url::parse(base).map_err(url_error)?;
+    let mut variants = Vec::new();
+    let mut height = None;
+    for line in playlist.lines().map(str::trim) {
+        if let Some(attrs) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+            height = attrs.split(',').find_map(|a| {
+                a.trim()
+                    .strip_prefix("RESOLUTION=")?
+                    .split_once('x')?
+                    .1
+                    .parse::<u32>()
+                    .ok()
+            });
+        } else if !line.is_empty() && !line.starts_with('#') {
+            let Some(h) = height.take() else { continue };
+            let Ok(url) = base.join(line) else { continue };
+            if validate_okcdn_url(url.as_str()).is_err() || url.origin() != base.origin() {
+                continue;
+            }
+            let label = format!("{h}p");
+            variants.push((
+                h,
+                VideoStream {
+                    url: url.to_string(),
+                    quality: Some(label.clone()),
+                    name: Some(format!("AnimeJL OK.ru {label}")),
+                    preferred: false,
+                    ..master.clone()
+                },
+            ));
+        }
+    }
+    variants.sort_by_key(|(h, _)| std::cmp::Reverse(*h));
+    variants.dedup_by_key(|(h, _)| *h);
+    Ok(variants.into_iter().take(10).map(|(_, v)| v).collect())
 }
 
 fn parse_okru_stream(html: &str, embed_url: &str) -> Result<VideoStream> {
@@ -547,16 +717,32 @@ fn ensure_full_length(media_url: &str, referer: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_sendvid_stream(html: &str, embed_url: &str) -> Result<VideoStream> {
+fn parse_embedded_mp4_stream(html: &str, embed_url: &str) -> Result<VideoStream> {
+    let four_shared =
+        Url::parse(embed_url).map_err(url_error)?.host_str() == Some("www.4shared.com");
+    let provider = if four_shared { "4shared" } else { "Sendvid" };
     let document = Html::parse_document(html);
     let url = document
         .select(&selector("video source[src], source#video_source[src]")?)
         .filter_map(|element| element.value().attr("src"))
-        .find(|url| validate_sendvid_media_url(url).is_ok())
-        .ok_or_else(|| Error::new("Sendvid did not publish an MP4 source"))?;
+        .find(|url| {
+            if !four_shared {
+                return validate_sendvid_media_url(url).is_ok();
+            }
+            Url::parse(url).is_ok_and(|u| {
+                u.scheme() == "https"
+                    && u.port().is_none()
+                    && u.username().is_empty()
+                    && u.password().is_none()
+                    && u.host_str()
+                        .is_some_and(|host| host.ends_with(".4shared.com"))
+                    && u.path().ends_with(".mp4")
+            })
+        })
+        .ok_or_else(|| Error::new(format!("{provider} did not publish an MP4 source")))?;
     Ok(VideoStream {
         url: url.to_string(),
-        name: Some("AnimeJL Sendvid".to_string()),
+        name: Some(format!("AnimeJL {provider}")),
         format: Some("mp4".to_string()),
         requires_proxy: true,
         preferred: true,
@@ -704,13 +890,37 @@ fn item_url(key: &str) -> Result<String> {
     Ok(format!("{BASE_URL}{key}"))
 }
 
+fn valid_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && slug.bytes().any(|b| b.is_ascii_alphanumeric())
+}
+
+fn parse_link(candidate: &str) -> Option<(String, Option<String>)> {
+    let url = Url::parse(candidate).ok()?;
+    if url.origin() != Url::parse(BASE_URL).ok()?.origin()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let path = url.path().trim_end_matches('/');
+    if !path.starts_with("/anime/") {
+        return None;
+    }
+    if let Some(key) = item_key(path) {
+        return Some((key, None));
+    }
+    let (parent, slug) = path.rsplit_once('/')?;
+    let key = item_key(parent)?;
+    (parent == key && valid_slug(slug)).then(|| (key, Some(path.to_owned())))
+}
+
 fn episode_url(key: &str) -> Result<String> {
-    let parts: Vec<_> = key.split('/').filter(|part| !part.is_empty()).collect();
-    if parts.len() != 4
-        || parts[0] != "anime"
-        || parts[1].parse::<u64>().is_err()
-        || !parts[3].starts_with("episodio-")
-        || parts[3]["episodio-".len()..].parse::<f32>().is_err()
+    if !parse_link(&format!("{BASE_URL}{key}"))
+        .is_some_and(|(_, episode)| episode.as_deref() == Some(key))
     {
         return Err(Error::new("invalid AnimeJL episode key"));
     }
@@ -748,10 +958,13 @@ fn validate_player_url(value: &str) -> Result<()> {
                 | "www.animejl.top"
                 | "sendvid.com"
                 | "www.sendvid.com"
+                | "www.4shared.com"
                 | "streamtape.com"
                 | "flaswish.com"
                 | "voe.sx"
                 | "uqload.io"
+                | "uqload.co"
+                | "uqload.ws"
                 | "uqload.vc"
                 | "uqload.is"
                 | "uqload.net"
@@ -781,7 +994,20 @@ fn validate_player_url(value: &str) -> Result<()> {
 fn validate_okcdn_url(value: &str) -> Result<()> {
     let url = Url::parse(value).map_err(url_error)?;
     let host = url.host_str().unwrap_or_default();
-    if url.scheme() != "https" || !(host == "okcdn.ru" || host.ends_with(".okcdn.ru")) {
+    // OK rotates otherwise identical HLS playlists between these CDN pools.
+    // Only accept its numbered edge nodes on the shared VK domain.
+    let numbered = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let ok_edge = host
+        .strip_suffix(".vkuser.net")
+        .and_then(|node| node.strip_prefix("ok"))
+        .and_then(|node| node.split_once('-'))
+        .is_some_and(|(pool, edge)| numbered(pool) && numbered(edge));
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !(host == "okcdn.ru" || host.ends_with(".okcdn.ru") || ok_edge)
+    {
         return Err(Error::new("OK.ru returned an unexpected media URL"));
     }
     Ok(())
@@ -792,14 +1018,14 @@ fn player_priority(value: &str) -> u8 {
         .ok()
         .and_then(|url| url.host_str().map(ToString::to_string))
         .map(|host| match host.as_str() {
-            "voe.sx" => 0,
+            "voe.sx" => 2,
             "ok.ru" | "www.ok.ru" => 1,
             "bysezoxexe.com" => 2,
             "vidhidepre.com" | "callistanise.com" => 3,
             "streamtape.com" => 3,
-            "sendvid.com" | "www.sendvid.com" => 4,
+            "sendvid.com" | "www.sendvid.com" | "www.4shared.com" => 4,
             "mp4upload.com" | "www.mp4upload.com" => 5,
-            host if host.starts_with("uqload.") => 6,
+            host if host.starts_with("uqload.") => 2,
             "videovard.sx" | "www.videovard.sx" => 7,
             "sbfull.com" | "www.sbfull.com" => 8,
             _ => 9,
@@ -935,6 +1161,7 @@ mod tests {
             .as_array()
             .unwrap();
         for origin in [
+            "https://*.vkuser.net",
             "https://*.uqload.vc",
             "https://n1mwq.org",
             "https://*.owphbf24.com",
@@ -1026,7 +1253,7 @@ mod tests {
         assert_eq!(candidates[0], "https://sendvid.com/embed/09s3htlt");
 
         let player = r#"<video><source id="video_source" src="https://videos2.sendvid.com/3a/6d/09s3htlt.mp4?token=test" type="video/mp4"></video>"#;
-        let stream = parse_sendvid_stream(player, &candidates[0]).unwrap();
+        let stream = parse_embedded_mp4_stream(player, &candidates[0]).unwrap();
         assert_eq!(
             stream.url,
             "https://videos2.sendvid.com/3a/6d/09s3htlt.mp4?token=test"
@@ -1051,6 +1278,113 @@ mod tests {
                 .url,
             "https://a1.mp4upload.com:183/d/token/video.mp4"
         );
+    }
+
+    #[test]
+    fn distinguishes_empty_search_from_broken_pages() {
+        let page = parse_catalog(r#"<ul class="ListAnimes"><h2>Aun no se han agregado juegos pc con estos filtros.</h2></ul>"#,1).unwrap();
+        assert!(page.entries.is_empty() && !page.has_next_page);
+        assert!(parse_catalog("<html>Site unavailable</html>", 1).is_err());
+    }
+
+    #[test]
+    fn resolves_movie_and_episode_links_against_the_registry() {
+        let key = "/anime/42/example";
+        let html = r#"var episodes = [
+            [1, "sub-espanol"],[2,"pelicula-1"],[3,"episodio-3"],[4,"../bad"],
+        ];"#;
+        let episodes = parse_episodes(html, key).unwrap();
+        assert_eq!(episodes.len(), 3);
+        for ep in episodes {
+            let url = episode_url(&ep.key).unwrap();
+            assert_eq!(
+                parse_link(&format!("{url}/?q=1")),
+                Some((key.into(), Some(ep.key)))
+            );
+        }
+        assert_eq!(
+            parse_link(&format!("{BASE_URL}{key}")),
+            Some((key.into(), None))
+        );
+        assert!(parse_link("https://unrelated.test/anime/42/example").is_none());
+        assert!(episode_url("/anime/42/example/bad/slug").is_err());
+        assert!(episode_url("/anime/42/example/..").is_err());
+    }
+
+    #[test]
+    fn ranks_relative_variants_and_keeps_external_audio_attached() {
+        let master = VideoStream {
+            is_hls: true,
+            ..Default::default()
+        };
+        let base = "https://video.okcdn.ru/path/master.m3u8";
+        let body="#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=320x180\nlow\n#EXT-X-STREAM-INF:RESOLUTION=1280x720\nhigh\n#EXT-X-STREAM-INF:RESOLUTION=1440x900\nhttps://other.test/unrelated";
+        let variants = okru_variants(&master, base, body).unwrap();
+        assert_eq!(variants.len(), 2);
+        assert_eq!(variants[0].url, "https://video.okcdn.ru/path/high");
+        assert_eq!(variants[0].quality.as_deref(), Some("720p"));
+        assert!(
+            okru_variants(&master, base, &format!("#EXT-X-MEDIA:TYPE=AUDIO\n{body}"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn keeps_embedded_movie_sources_on_their_provider() {
+        let player = "https://www.4shared.com/web/embed/file/example";
+        let html = r#"<video><source src="https://dc1.4shared.com/path/preview.mp4"></video>"#;
+        assert!(parse_embedded_mp4_stream(html, player).is_ok());
+        assert!(parse_embedded_mp4_stream(
+            &html.replace("4shared.com", "4shared.com.other.test"),
+            player
+        )
+        .is_err());
+        assert!(parse_embedded_mp4_stream(html, "https://sendvid.com/embed/example").is_err());
+    }
+
+    #[test]
+    fn selects_only_uqload_player_media() {
+        let script =
+            r#"sources:[{file:"https://strm1.uqload.vc/video.m3u8"}],tracks:[{file:"/empty.srt"}]"#;
+        let embed = "https://uqload.vc/embed-test.html";
+        assert!(uqload_source(script, embed).unwrap().is_hls);
+        assert!(uqload_source(&script.replace("uqload.vc", "uqload.vc.example"), embed).is_none());
+        assert!(uqload_source(&script.replace("sources", "tracks"), embed).is_none());
+        for domain in ["uqload.co", "uqload.ws"] {
+            assert!(validate_player_url(&format!("https://{domain}/embed-test.html")).is_ok());
+        }
+    }
+
+    #[test]
+    fn only_retries_transport_errors_once() {
+        for (message, expected) in [("HTTP 404", 1), ("error sending request for url", 2)] {
+            let mut calls = 0;
+            let result: Result<()> = retry_transport(|| {
+                calls += 1;
+                Err(Error::new(message))
+            });
+            assert!(result.is_err());
+            assert_eq!(calls, expected);
+        }
+    }
+
+    #[test]
+    fn accepts_rotating_ok_edges_without_accepting_unrelated_vk_hosts() {
+        let player = r#"ondemandHls&quot;:&quot;https://ok6-29.vkuser.net/master.m3u8&quot;"#;
+        let stream = parse_okru_stream(player, "https://ok.ru/videoembed/1").unwrap();
+        let playlist = "#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1280x720\nvideo.m3u8";
+        let variants = okru_variants(&stream, &stream.url, playlist).unwrap();
+        assert_eq!(variants[0].url, "https://ok6-29.vkuser.net/video.m3u8");
+        for host in [
+            "vkuser.net",
+            "other.vkuser.net",
+            "ok6-.vkuser.net",
+            "ok6-29.vkuser.net.example",
+            "ok6-29.vkuser.net:8080",
+        ] {
+            assert!(validate_okcdn_url(&format!("https://{host}/video.m3u8")).is_err());
+        }
     }
 
     #[test]

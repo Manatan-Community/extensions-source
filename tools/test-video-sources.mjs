@@ -1,5 +1,5 @@
 // Bounded live audit of the eight native video packages in a dedicated test app.
-// node tools/test-video-sources.mjs http://127.0.0.1:<task-port> [source-name]
+// node tools/test-video-sources.mjs http://localhost:<task-port> [source-name]
 // This checks transport bytes, not decoded playback. Follow with 30s + seek UI tests.
 // Output deliberately excludes stream URLs, request headers and response bodies.
 import assert from 'node:assert/strict';
@@ -10,7 +10,6 @@ const cases = [
   ['Anikoto', 'Solo Leveling', 'Solo Leveling'],
   ['AniWave (Unoriginal)', 'One Piece', 'One Piece'],
   ['AsianCTV', 'My Bias, My Boss', 'My Bias, My Boss (2026)'],
-  ['ShuttleTV', 'Spirited Away', 'Spirited Away'],
   ['ReAnime', 'One Piece', 'ONE PIECE'],
   ['AnimeOnsen', 'Studio Apartment', 'Studio Apartment, Good Lighting, Angel Included'],
   ['AniZone', 'One Piece', 'One Piece'],

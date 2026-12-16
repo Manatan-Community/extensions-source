@@ -16,22 +16,16 @@ pub(super) fn resolve(player_url: &str, language: &str, name: &str) -> Result<Vi
         .error_for_status()?;
     let payload = response.json()?;
     let media = parse_metadata(&payload)?;
-    let mut progress = media.url.clone();
-    progress
-        .path_segments_mut()
-        .map_err(|_| Error::new("Invalid ReAnime download URL"))?
-        .push("progress");
     let ready = Client::browser()
-        .get(progress.as_str())
-        .header("Accept", "text/event-stream")
+        .get(media.url.as_str())
+        .header("Range", "bytes=0-63")
         .header("Referer", "https://flixcloud.cc/")
-        .timeout_ms(4_000)
+        .timeout_ms(6_000)
         .max_body_bytes(16 * 1024)
-        .send()
-        .map_err(|_| Error::new("ReAnime's download server did not finish preparing the video"))?;
-    if ready.status() != 200 || !download_ready(ready.text()?) {
+        .send()?;
+    if ready.status() != 206 || !media_header(ready.bytes()) {
         return Err(Error::new(
-            "ReAnime's download server has not prepared the video",
+            "ReAnime server did not return playable video bytes",
         ));
     }
 
@@ -177,11 +171,8 @@ fn parse_metadata(payload: &Value) -> Result<Media<'_>> {
     })
 }
 
-fn download_ready(body: &str) -> bool {
-    body.lines()
-        .filter_map(|line| line.strip_prefix("data:"))
-        .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
-        .any(|event| event["status"] == "ready")
+fn media_header(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) || bytes.get(4..8) == Some(b"ftyp")
 }
 
 #[cfg(test)]
@@ -211,13 +202,14 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_server_variant_and_uses_only_ready_events() {
+    fn keeps_the_server_variant_and_checks_video_signatures() {
         let url = metadata_url("https://flixcloud.cc/e/sample?v=2").unwrap();
         assert_eq!(
             url.as_str(),
             "https://flixcloud.cc/d/sample/__data.json?v=2"
         );
-        assert!(!download_ready("data: {\"status\":\"building\"}\n\n"));
-        assert!(download_ready("data: {\"status\":\"ready\"}\n\n"));
+        assert!(media_header(&[0x1a, 0x45, 0xdf, 0xa3]));
+        assert!(media_header(b"0000ftypisom"));
+        assert!(!media_header(b"<html>"));
     }
 }

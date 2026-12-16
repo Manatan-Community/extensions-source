@@ -292,7 +292,7 @@ impl VideoSource for AnimeAv1 {
                 "AnimeAv1 returned no supported playback mirrors",
             ));
         }
-        Ok(streams)
+        Ok(with_automatic_choices(streams))
     }
 
     fn resolve_stream(
@@ -318,14 +318,55 @@ impl VideoSource for AnimeAv1 {
             .and_then(Value::as_str)
             .filter(|language| matches!(*language, "SUB" | "DUB"))
             .ok_or_else(|| Error::new("AnimeAv1 mirror audio is missing"))?;
-        let mirror = PlayerMirror {
-            language: language.into(),
-            url: url.into(),
-        };
-        Ok(self
-            .resolve_mirror(&mirror, &episode_url(&episode.key)?)?
+        let referer = episode_url(&episode.key)?;
+        let alternatives = stream
+            .extra
+            .get("alternatives")
+            .and_then(Value::as_array)
             .into_iter()
-            .next())
+            .flatten()
+            .filter_map(Value::as_str);
+        let mut last_error = None;
+        for candidate in std::iter::once(url).chain(alternatives).take(5) {
+            let mirror = PlayerMirror {
+                language: language.into(),
+                url: candidate.into(),
+            };
+            match self.resolve_mirror(&mirror, &referer) {
+                Ok(streams) => {
+                    if let Some(stream) = streams.into_iter().next() {
+                        return Ok(Some(stream));
+                    }
+                }
+                Err(err) => last_error = Some(err),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| Error::new("No playable AnimeAv1 stream")))
+    }
+
+    fn handle_url(&mut self, candidate: &str) -> Result<Option<manatan_sdk::UrlResolveResult>> {
+        let Some((key, episode)) = parse_link(candidate) else {
+            return Ok(None);
+        };
+        let url = item_url(&key)?;
+        let html = self.html(&url)?;
+        let video_episode = if let Some(target) = episode {
+            let Some(found) = parse_episodes(&html, &key)?
+                .into_iter()
+                .find(|ep| ep.key == target)
+            else {
+                return Ok(None);
+            };
+            Some(found)
+        } else {
+            None
+        };
+        Ok(Some(manatan_sdk::UrlResolveResult {
+            item: Some(parse_details(&html, &key, &url)?),
+            episode_key: video_episode.as_ref().map(|ep| ep.key.clone()),
+            video_episode,
+            ..Default::default()
+        }))
     }
 
     fn item_url(&mut self, item: &CatalogItem) -> Result<Option<String>> {
@@ -348,6 +389,9 @@ fn parse_catalog(html: &str, page: u32) -> Result<Paged<CatalogItem>> {
     let title = selector("header h3")?;
     let image = selector("figure img")?;
     if document.select(&cards).next().is_none() {
+        if html.contains("pagination:{") && html.contains("totalPages:0,totalRecords:0}") {
+            return Ok(Paged::new(Vec::new(), false));
+        }
         return Err(Error::new("AnimeAv1 returned an unsupported catalog page"));
     }
     let mut items = Vec::new();
@@ -424,11 +468,21 @@ fn parse_episodes(html: &str, item_key: &str) -> Result<Vec<VideoEpisode>> {
     let anchors = selector(&pattern)?;
     let mut episodes = Vec::new();
     let mut seen = BTreeSet::new();
-    for anchor in document.select(&anchors) {
-        let Some(href) = anchor.value().attr("href") else {
-            continue;
-        };
-        let Some(key) = episode_key(href, item_key) else {
+    // Only the selected range has rendered links. The page data lists every episode.
+    let records = Regex::new(r"\{id:[0-9]+,number:([0-9]+(?:\.[0-9]+)?)\}").map_err(regex_error)?;
+    let numbers = html
+        .split_once("episodes:[")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(list, _)| list)
+        .unwrap_or_default();
+    let embedded = records
+        .captures_iter(numbers)
+        .map(|row| format!("{item_key}/{}", &row[1]));
+    let links = document
+        .select(&anchors)
+        .filter_map(|anchor| anchor.value().attr("href").map(str::to_owned));
+    for href in links.chain(embedded) {
+        let Some(key) = episode_key(&href, item_key) else {
             continue;
         };
         if !seen.insert(key.clone()) {
@@ -467,12 +521,49 @@ fn audio_label(language: &str) -> &str {
     }
 }
 
+// Automatic choices try only mirrors of the requested audio. Explicit choices
+// still resolve exactly one provider, including when selected for a download.
+fn with_automatic_choices(streams: Vec<VideoStream>) -> Vec<VideoStream> {
+    let mut choices = Vec::new();
+    for language in ["SUB", "DUB"] {
+        let mut group = streams
+            .iter()
+            .filter(|stream| stream.extra["audio"] == language);
+        let Some(first) = group.next() else { continue };
+        let mut primary = first.clone();
+        primary.preferred = choices.is_empty();
+        let alternatives: Vec<_> = group
+            .map(|stream| stream.extra["mirrorUrl"].clone())
+            .collect();
+        let multiple = !alternatives.is_empty();
+        if multiple {
+            primary.name = Some(format!("{} · Automático", audio_label(language)));
+            primary
+                .extra
+                .insert("alternatives".into(), Value::Array(alternatives));
+        }
+        choices.push(primary);
+        if multiple {
+            choices.extend(
+                streams
+                    .iter()
+                    .filter(|stream| stream.extra["audio"] == language)
+                    .cloned()
+                    .map(|mut stream| {
+                        stream.preferred = false;
+                        stream
+                    }),
+            );
+        }
+    }
+    choices
+}
+
 fn deferred_mirrors(mut candidates: Vec<PlayerMirror>) -> Vec<VideoStream> {
     candidates.sort_by_key(|mirror| {
         let priority = Url::parse(&mirror.url)
             .ok()
             .map_or(5, |url| match url.host_str() {
-                Some("player.zilla-networks.com") => 0,
                 // Prefer a direct file before opening a dynamic player frame.
                 Some("mp4upload.com" | "www.mp4upload.com") => 1,
                 Some("byselapuix.com") => 2,
@@ -615,6 +706,18 @@ fn parse_mp4upload_candidates(html: &str) -> Result<Vec<PlayerMirror>> {
 }
 
 fn parse_mp4upload_media_url(html: &str) -> Result<String> {
+    let document = Html::parse_document(html);
+    for element in document.select(&selector("video[src], video source[src]")?) {
+        if let Some(src) = element
+            .value()
+            .attr("src")
+            .filter(|src| validate_mp4upload_media_url(src).is_ok())
+        {
+            return Ok(src.to_owned());
+        }
+    }
+    // Older embeds configure the player with an inline source.
+
     let url = Regex::new(r#"src:\s*\"(https://[^\"]+/video\.mp4(?:\?[^\"]*)?)\""#)
         .map_err(regex_error)?
         .captures(html)
@@ -716,6 +819,23 @@ fn image_request(element: ElementRef<'_>) -> Option<ImageRequest> {
         .attr("src")
         .and_then(absolute_site_or_cdn_url)
         .map(|url| ImageRequest::get(url).header("Referer", format!("{BASE_URL}/")))
+}
+
+fn parse_link(candidate: &str) -> Option<(String, Option<String>)> {
+    let url = Url::parse(candidate).ok()?;
+    if url.origin() != Url::parse(BASE_URL).ok()?.origin()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let path = url.path().trim_end_matches('/');
+    if let Some(item) = item_key(path) {
+        return Some((item, None));
+    }
+    let item = item_key(path.rsplit_once('/')?.0)?;
+    let episode = episode_key(path, &item)?;
+    Some((item, Some(episode)))
 }
 
 fn item_key(value: &str) -> Option<String> {
@@ -917,10 +1037,86 @@ manatan_sdk::export_extension!(manatan_sdk::Extension::new().video("animeav1", A
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn auto_keeps_audio_and_manual_choices_separate() {
+        let choices = with_automatic_choices(deferred_mirrors(
+            [("DUB", "dub"), ("SUB", "sub"), ("SUB", "backup")]
+                .into_iter()
+                .map(|(audio, id)| PlayerMirror {
+                    language: audio.into(),
+                    url: format!("https://streamtape.com/e/{id}"),
+                })
+                .collect(),
+        ));
+        assert_eq!(choices.len(), 4);
+        assert!(choices[0].preferred);
+        assert_eq!(
+            choices[0].extra["alternatives"],
+            serde_json::json!(["https://streamtape.com/e/backup"])
+        );
+        assert!(choices[1..]
+            .iter()
+            .all(|x| !x.extra.contains_key("alternatives") && !x.preferred));
+        assert_eq!(choices[3].extra["audio"], "DUB");
+    }
+
+    #[test]
+    fn complete_ranges_preserve_gaps_and_deduplicate_visible_links() {
+        let html = r#"<a href="/media/show/1">1</a><script>data={episodes:[{id:10,number:1},{id:11,number:51},{id:12,number:220}],relations:[]}</script>"#;
+        let episodes = parse_episodes(html, "/media/show").unwrap();
+        let keys: Vec<_> = episodes.iter().map(|ep| ep.key.as_str()).collect();
+        assert_eq!(keys, ["/media/show/220", "/media/show/51", "/media/show/1"]);
+    }
+
+    #[test]
+    fn distinguish_empty_search_from_unrecognized_page() {
+        let empty = parse_catalog(
+            "pagination:{currentPage:1,recordsPerPage:20,totalPages:0,totalRecords:0}",
+            1,
+        )
+        .unwrap();
+        assert!(empty.entries.is_empty() && !empty.has_next_page);
+        assert!(parse_catalog("<html>unavailable</html>", 1).is_err());
+    }
+
+    #[test]
+    fn resolve_only_site_media_links() {
+        assert_eq!(
+            parse_link("https://animeav1.com/media/show/?q=1"),
+            Some(("/media/show".into(), None))
+        );
+        assert_eq!(
+            parse_link("https://animeav1.com/media/show/51#episode"),
+            Some(("/media/show".into(), Some("/media/show/51".into())))
+        );
+        for bad in [
+            "https://example.org/media/show",
+            "https://animeav1.com/media/show/foo",
+            "https://animeav1.com/catalogo",
+        ] {
+            assert!(parse_link(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn mp4upload_accepts_video_elements_and_checks_host() {
+        let url = "https://a1.mp4upload.com:183/d/movie/video.mp4";
+        for html in [
+            format!(r#"<video src="{url}"></video>"#),
+            format!("<video><source src='{url}'></video>"),
+            format!(r#"player({{src: "{url}"}})"#),
+        ] {
+            assert_eq!(parse_mp4upload_media_url(&html).unwrap(), url);
+        }
+        assert!(
+            parse_mp4upload_media_url("<video src='https://example.org/video.mp4'></video>")
+                .is_err()
+        );
+    }
 
     #[test]
     fn refresh_without_requested_changes_preserves_host_state() {
-        let mut source = AnimeAv1::default();
+        let mut source = AnimeAv1;
         let result = source
             .refresh_episodes(manatan_sdk::CatalogRefreshRequest {
                 item: CatalogItem::default(),

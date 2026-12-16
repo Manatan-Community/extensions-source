@@ -22,18 +22,32 @@ pub fn search(query: &str) -> Result<Vec<DatasetManga>> {
 
 fn fetch<T: DeserializeOwned>(operation: &str) -> Result<T> {
     let script = BROWSER_SCRIPT.replace("MANATAN_SITE_OPERATION", operation);
-    let response: WebViewResponse = browser::open(&WebViewRequest {
-        url: format!("{BASE_URL}/"),
+    let mut request = serde_json::to_value(WebViewRequest {
+        // Use the existing same-origin catalog metadata as a lightweight document.
+        url: format!("{BASE_URL}/config.json"),
         cookie_url: Some(BASE_URL.into()),
         timeout_ms: Some(35_000),
-        wait_for: Some(WebViewWait::Script { script }),
+        wait_for: Some(WebViewWait::Script {
+            script: format!(
+                r#"location.origin === {} && document.readyState !== "loading" && !/just a moment|checking your browser/i.test(document.title)"#,
+                serde_json::to_string(BASE_URL)?
+            ),
+        }),
         scripts: vec![WebViewScript {
             id: Some(RESPONSE_ID.into()),
-            script: "window.__manatanSoraResponse".into(),
+            // The host awaits the returned promise and delivers its result once.
+            script,
             ..Default::default()
         }],
         ..Default::default()
     })?;
+    // Older hosts ignore reuseDocument and navigate normally.
+    request["session"] = serde_json::json!({
+        "id": "catalog-fetch",
+        "persistence": "ephemeral",
+        "reuseDocument": true
+    });
+    let response: WebViewResponse = browser::open(&request)?;
     let value = response
         .script_results
         .into_iter()

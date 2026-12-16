@@ -312,7 +312,7 @@ impl<C: AnikotoConfig> AnikotoSource<C> {
             return self.extract_mewcdn(embed_url, data, intro, outro);
         }
         if is_hls_url(embed_url) {
-            return Ok(vec![stream::<C>(
+            return Ok(vec![stream(
                 embed_url,
                 data,
                 None,
@@ -323,7 +323,7 @@ impl<C: AnikotoConfig> AnikotoSource<C> {
         }
         let (body, _) = self.get_text(embed_url, Some(&format!("{}/", self.base_url())), false)?;
         if body.trim_start().starts_with("#EXTM3U") {
-            return Ok(vec![stream::<C>(
+            return Ok(vec![stream(
                 embed_url,
                 data,
                 None,
@@ -344,7 +344,7 @@ impl<C: AnikotoConfig> AnikotoSource<C> {
             .or_else(|| capture(&body, r#"(?i)(?:file|source|url|src)\s*[:=]\s*["']([^"']*(?:\.m3u8|/stream/)[^"']*)["']"#, 1));
         if let Some(direct) = direct {
             let url = absolute_url(embed_url, &direct)?;
-            return Ok(vec![stream::<C>(
+            return Ok(vec![stream(
                 &url,
                 data,
                 Some(embed_url),
@@ -399,7 +399,7 @@ impl<C: AnikotoConfig> AnikotoSource<C> {
                 ..MediaTrack::default()
             })
             .collect();
-        let mut base = stream::<C>(
+        let mut base = stream(
             &url,
             data,
             Some(&format!("{origin}/")),
@@ -455,7 +455,7 @@ impl<C: AnikotoConfig> AnikotoSource<C> {
                 }
             }
         }
-        Ok(vec![stream::<C>(
+        Ok(vec![stream(
             &hls,
             data,
             Some("https://mewcdn.online/"),
@@ -1003,33 +1003,60 @@ pub fn parse_server_list_html_for<C: AnikotoConfig>(
     Ok(hosters)
 }
 
-fn filter_hosters<C: AnikotoConfig>(hosters: Vec<VideoHoster>) -> Vec<VideoHoster> {
-    let enabled_servers = context::preference::<Vec<String>>("servers").ok().flatten();
-    let enabled_types = context::preference::<Vec<String>>("types").ok().flatten();
-    hosters
-        .into_iter()
-        .filter(|hoster| {
-            let Some(data) = hoster
-                .internal_data
-                .as_deref()
-                .and_then(|value| serde_json::from_str::<HosterData>(value).ok())
-            else {
-                return false;
-            };
-            enabled_servers.as_ref().is_none_or(|values| {
-                values
-                    .iter()
-                    .any(|value| C::server_matches(value, &data.server_name))
-            }) && enabled_types.as_ref().is_none_or(|values| {
-                values
-                    .iter()
-                    .any(|value| value.eq_ignore_ascii_case(&data.kind))
-            })
-        })
-        .collect()
+const DEFAULT_TYPES: &[&str] = &["Sub", "HSub", "Dub", "A-Dub"];
+
+fn enabled_values(key: &str, defaults: &[&str]) -> Vec<String> {
+    // An absent preference means the choices shown in settings. An explicitly
+    // empty selection must stay empty, and unlisted servers must stay disabled.
+    context::preference::<Vec<String>>(key)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| defaults.iter().map(|value| (*value).into()).collect())
 }
 
-fn stream<C: AnikotoConfig>(
+fn filter_hosters<C: AnikotoConfig>(hosters: Vec<VideoHoster>) -> Vec<VideoHoster> {
+    let enabled_servers = enabled_values("servers", C::HOSTERS);
+    let enabled_types = enabled_values("types", DEFAULT_TYPES);
+    let preferred_server = context::preference::<String>("server").ok().flatten();
+    let preferred_server = preferred_server
+        .as_deref()
+        .or_else(|| C::HOSTERS.first().copied());
+    let mut preferred = Vec::new();
+    let mut others = Vec::new();
+    for hoster in hosters {
+        let Some(data) = hoster
+            .internal_data
+            .as_deref()
+            .and_then(|value| serde_json::from_str::<HosterData>(value).ok())
+        else {
+            continue;
+        };
+        if !enabled_servers
+            .iter()
+            .any(|value| C::server_matches(value, &data.server_name))
+            || !enabled_types
+                .iter()
+                .any(|value| type_matches(value, &data.kind))
+        {
+            continue;
+        }
+        // Stable stream sorting keeps the preferred server first for equal language and quality.
+        if preferred_server.is_some_and(|value| C::server_matches(value, &data.server_name)) {
+            preferred.push(hoster);
+        } else {
+            others.push(hoster);
+        }
+    }
+    preferred.extend(others);
+    preferred
+}
+
+fn type_matches(configured: &str, actual: &str) -> bool {
+    configured.eq_ignore_ascii_case(actual)
+        || (configured.eq_ignore_ascii_case("HSub") && actual.eq_ignore_ascii_case("H-Sub"))
+}
+
+fn stream(
     url: &str,
     data: &HosterData,
     referer: Option<&str>,
@@ -1057,7 +1084,6 @@ fn stream<C: AnikotoConfig>(
             manatan_sdk::client::BROWSER_USER_AGENT.into(),
         ),
     ]);
-    let preferred_server = context::preference::<String>("server").ok().flatten();
     let preferred_type = context::preference::<String>("type").ok().flatten();
     Ok(VideoStream {
         url: url.to_owned(),
@@ -1069,12 +1095,10 @@ fn stream<C: AnikotoConfig>(
         quality: Some("Auto".into()),
         format: Some("hls".into()),
         is_hls: true,
-        preferred: preferred_server
-            .as_deref()
-            .is_some_and(|value| C::server_matches(value, &data.server_name))
-            && preferred_type
-                .as_deref()
-                .is_some_and(|value| value.eq_ignore_ascii_case(&data.kind)),
+        preferred: type_matches(
+            preferred_type.as_deref().unwrap_or(DEFAULT_TYPES[0]),
+            &data.kind,
+        ),
         initialized: true,
         headers,
         subtitles,
@@ -1304,7 +1328,7 @@ fn anikoto_preferences<C: AnikotoConfig>() -> Vec<PreferenceDefinition> {
                 ("Dub", "Dub"),
                 ("Alternate Dub", "A-Dub"),
             ]),
-            default: "Sub".into(),
+            default: DEFAULT_TYPES[0].into(),
         },
         PreferenceDefinition::MultiSelect {
             key: "types".into(),
@@ -1316,7 +1340,7 @@ fn anikoto_preferences<C: AnikotoConfig>() -> Vec<PreferenceDefinition> {
                 ("Dub", "Dub"),
                 ("Alternate Dub", "A-Dub"),
             ]),
-            default: vec!["Sub".into(), "HSub".into(), "Dub".into(), "A-Dub".into()],
+            default: DEFAULT_TYPES.iter().map(|value| (*value).into()).collect(),
         },
     ]
 }
@@ -1562,13 +1586,7 @@ fn sort_streams(mut streams: Vec<VideoStream>) -> Vec<VideoStream> {
         .ok()
         .flatten()
         .unwrap_or_else(|| "1080p".into());
-    streams.sort_by_key(|stream| {
-        !stream
-            .name
-            .as_deref()
-            .unwrap_or_default()
-            .contains(&quality)
-    });
+    streams.sort_by_key(|stream| stream.quality.as_deref() != Some(quality.as_str()));
     streams.sort_by_key(|stream| !stream.preferred);
     streams
 }
@@ -1742,6 +1760,59 @@ fn url_error(error: url::ParseError) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_install_filters_unlisted_servers_before_resolution() {
+        let hoster = |name: &str| VideoHoster {
+            name: name.into(),
+            internal_data: Some(
+                json!({
+                    "type": "Sub",
+                    "serverId": "1",
+                    "serverName": name,
+                    "episodePath": "/watch/example"
+                })
+                .to_string(),
+            ),
+            ..VideoHoster::default()
+        };
+        let filtered =
+            filter_hosters::<AlternateLayout>(vec![hoster("Kiwi-Stream"), hoster("Unlisted")]);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "Kiwi-Stream");
+    }
+
+    #[test]
+    fn hard_sub_matches_both_server_labels() {
+        assert!(type_matches("HSub", "H-Sub"));
+        assert!(type_matches("HSub", "HSub"));
+        assert!(!type_matches("Sub", "H-Sub"));
+    }
+
+    #[test]
+    fn language_preference_survives_an_unavailable_server() {
+        let candidate = |kind: &str| {
+            let data = HosterData {
+                kind: kind.into(),
+                server_name: "Backup".into(),
+                server_id: "1".into(),
+                episode_path: "/watch/example".into(),
+            };
+            stream(
+                "https://media.example.test/master.m3u8",
+                &data,
+                None,
+                vec![],
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let ranked = sort_streams(vec![candidate("Dub"), candidate("Sub")]);
+        assert!(ranked[0].preferred);
+        assert_eq!(ranked[0].name.as_deref(), Some("Backup - Sub - Auto"));
+        assert!(!ranked[1].preferred);
+    }
 
     struct AlternateLayout;
 
@@ -1956,7 +2027,7 @@ mod tests {
             server_name: "Vidstream-2".into(),
             episode_path: "/watch/example/ep-1".into(),
         };
-        let video = stream::<StandardAnikotoConfig>(
+        let video = stream(
             "https://fetch.nexabloom.top/anime/example/master.m3u8",
             &data,
             Some("https://megaplay.buzz/"),

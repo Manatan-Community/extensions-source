@@ -2,8 +2,8 @@
   "schemaVersion": 2,
   "id": "witanime",
   "name": "WIT ANIME",
-  "version": "0.1.4",
-  "versionCode": 5,
+  "version": "0.1.7",
+  "versionCode": 8,
   "apiVersion": 2,
   "minimumManatanVersion": "1.1.0",
   "wasm": "extension.wasm",
@@ -34,6 +34,7 @@
         "https://app.videas.fr",
         "https://*.videas.fr",
         "https://hgcloud.to",
+        "https://*.premilkyway.com",
         "https://*.hgcloud.to",
         "https://audinifer.com",
         "https://*.audinifer.com",
@@ -94,6 +95,10 @@
       "urlPatterns": [
         {
           "pattern": "https://witanime.site/anime/*",
+          "kind": "item"
+        },
+        {
+          "pattern": "https://witanime.site/movie/*",
           "kind": "item"
         },
         {

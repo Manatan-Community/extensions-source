@@ -215,7 +215,7 @@ impl VideoSource for AsianCtv {
         let mut url = Url::parse(BASE_URL).map_err(url_error)?;
         url.query_pairs_mut()
             .append_pair("s", query.trim())
-            .append_pair("post_type", "series")
+            .append_pair("type", "movies")
             .append_pair("paged", &page.max(1).to_string());
         self.listing_page(url.as_str())
     }
@@ -273,6 +273,39 @@ impl VideoSource for AsianCtv {
         }])
     }
 
+    fn handle_url(&mut self, value: &str) -> Result<Option<manatan_sdk::UrlResolveResult>> {
+        if validate_site_url(value).is_err() {
+            return Ok(None);
+        }
+        if let Some(key) = series_slug(value) {
+            let item = self.details(CatalogItem {
+                key,
+                ..Default::default()
+            })?;
+            return Ok(Some(manatan_sdk::UrlResolveResult {
+                item: Some(item),
+                ..Default::default()
+            }));
+        }
+        let Some(slug) = episode_to_series_slug(value) else {
+            return Ok(None);
+        };
+        let key = episode_slug(value).unwrap();
+        // Episode permalinks can include a release year omitted from the series permalink.
+        for candidate in std::iter::once(slug.as_str()).chain(without_year(&slug)) {
+            let html = self.html(&format!("{BASE_URL}/series/{candidate}/"))?;
+            if let Some(episode) = parse_episodes(&html)?.into_iter().find(|e| e.key == key) {
+                return Ok(Some(manatan_sdk::UrlResolveResult {
+                    item: Some(parse_details(&html, candidate)?),
+                    episode_key: Some(key),
+                    video_episode: Some(episode),
+                    ..Default::default()
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     fn item_url(&mut self, item: &CatalogItem) -> Result<Option<String>> {
         Ok(Some(format!(
             "{BASE_URL}/series/{}/",
@@ -291,16 +324,17 @@ impl VideoSource for AsianCtv {
 
 fn parse_catalog_page(html: &str) -> Result<Paged<CatalogItem>> {
     let document = Html::parse_document(html);
-    let series_anchor = selector("a[href*=\"/series/\"]")?;
-    let episode_anchor = selector(
-        ".list-episode-item a[href*=\"episode\"], .list-episode-item-2 a[href*=\"episode\"]",
-    )?;
+    let series_anchor = selector(".content-left .list-episode-item a[href*='/series/'], .content-left .list-episode-item-2 a[href*='/series/']")?;
+    let heading = selector("h2, h3")?;
     let image_selector = selector("img")?;
     let mut entries = Vec::new();
     let mut seen = BTreeSet::new();
 
     for anchor in document.select(&series_anchor) {
-        let Some(slug) = series_slug(anchor.value().attr("href").unwrap_or_default()) else {
+        let Some(url) = anchor.value().attr("href").and_then(absolute) else {
+            continue;
+        };
+        let Some(slug) = series_slug(&url) else {
             continue;
         };
         if !seen.insert(slug.clone()) {
@@ -311,14 +345,20 @@ fn parse_catalog_page(html: &str) -> Result<Paged<CatalogItem>> {
             .attr("title")
             .map(clean)
             .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| clean(&anchor.text().collect::<String>()));
+            .or_else(|| {
+                anchor
+                    .select(&heading)
+                    .next()
+                    .map(|h| clean(&h.text().collect::<String>()))
+            })
+            .unwrap_or_default();
         if title.is_empty() {
             continue;
         }
         entries.push(CatalogItem {
             key: slug,
             title,
-            url: absolute(anchor.value().attr("href").unwrap_or_default()),
+            url: Some(url),
             cover: anchor
                 .select(&image_selector)
                 .next()
@@ -329,44 +369,18 @@ fn parse_catalog_page(html: &str) -> Result<Paged<CatalogItem>> {
     }
 
     if entries.is_empty() {
-        for anchor in document.select(&episode_anchor) {
-            let href = anchor.value().attr("href").unwrap_or_default();
-            let Some(slug) = episode_to_series_slug(href) else {
-                continue;
-            };
-            if !seen.insert(slug.clone()) {
-                continue;
-            }
-            let title = anchor
-                .value()
-                .attr("title")
-                .map(clean)
-                .or_else(|| {
-                    anchor
-                        .select(&selector("h2, h3").ok()?)
-                        .next()
-                        .map(|element| clean(&element.text().collect::<String>()))
-                })
-                .unwrap_or_else(|| title_from_slug(&slug));
-            entries.push(CatalogItem {
-                key: slug.clone(),
-                title: strip_episode_suffix(&title),
-                url: Some(format!("{BASE_URL}/series/{slug}/")),
-                cover: anchor
-                    .select(&image_selector)
-                    .next()
-                    .and_then(image_from_element),
-                content_rating: Some("suggestive".to_string()),
-                ..CatalogItem::default()
-            });
-        }
+        return parse_episode_cards(&document);
     }
-    let next = selector("a.next, a.next.page-numbers")?;
+    let next = selector(".content-left a.next")?;
     Ok(Paged::new(entries, document.select(&next).next().is_some()))
 }
 
 fn parse_latest_page(html: &str) -> Result<Paged<CatalogItem>> {
     let document = Html::parse_document(html);
+    parse_episode_cards(&document)
+}
+
+fn parse_episode_cards(document: &Html) -> Result<Paged<CatalogItem>> {
     let anchors = selector(
         ".content-left .list-episode-item a[href*='episode'], .content-left .list-episode-item-2 a[href*='episode']",
     )?;
@@ -401,7 +415,7 @@ fn parse_latest_page(html: &str) -> Result<Paged<CatalogItem>> {
             ..CatalogItem::default()
         });
     }
-    let next = selector("a.next, a.next.page-numbers")?;
+    let next = selector(".content-left a.next")?;
     Ok(Paged::new(entries, document.select(&next).next().is_some()))
 }
 
@@ -421,13 +435,39 @@ fn parse_details(html: &str, slug: &str) -> Result<CatalogItem> {
         .map(|element| clean(&element.text().collect::<String>()))
         .filter(|value| !value.is_empty())
         .collect();
-    let info = clean(&root.text().collect::<String>());
+    let mut description = Vec::new();
+    let mut in_description = false;
+    let mut status = None;
+    let label = selector("span")?;
+    for paragraph in root.select(&selector(".info p")?) {
+        let field = paragraph
+            .select(&label)
+            .next()
+            .map(|el| clean(&el.text().collect::<String>()));
+        let content = clean(&paragraph.text().collect::<String>());
+        let mut value = content.as_str();
+        if let Some(field) = field {
+            value = content.strip_prefix(&field).unwrap_or(&content).trim();
+            in_description = field.eq_ignore_ascii_case("Description:");
+            if field.eq_ignore_ascii_case("Status:") {
+                status = match value.to_ascii_lowercase().as_str() {
+                    "ongoing" => Some(Value::from("ONGOING")),
+                    "completed" | "complete" => Some(Value::from("COMPLETED")),
+                    _ => None,
+                };
+            }
+        }
+        if in_description && !value.is_empty() {
+            description.push(value.to_string());
+        }
+    }
     Ok(CatalogItem {
         key: slug.to_string(),
         title,
         url: Some(format!("{BASE_URL}/series/{slug}/")),
         cover,
-        description: Some(info),
+        description: (!description.is_empty()).then(|| description.join("\n\n")),
+        status,
         tags,
         initialized: true,
         language: Some("en".to_string()),
@@ -841,24 +881,26 @@ fn episode_slug(value: &str) -> Option<String> {
     if url.host_str()? != "asianctv.in" {
         return None;
     }
-    let slug = url.path_segments()?.find(|part| !part.is_empty())?;
+    let slug = url.path().trim_matches('/');
     validate_slug(slug).ok().map(str::to_string)
+}
+
+fn without_year(slug: &str) -> Option<&str> {
+    let (base, year) = slug.rsplit_once('-')?;
+    (!base.is_empty() && year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(base)
 }
 
 fn episode_to_series_slug(value: &str) -> Option<String> {
     let slug = episode_slug(value)?;
-    let regex = Regex::new(r"(?i)^(.+?)(?:-\d{4})?-episode-\d+(?:-\d+)?$").ok()?;
-    let captures = regex.captures(&slug)?;
-    let base = captures.get(1)?.as_str();
-    let year = Regex::new(r"-(\d{4})-episode-")
-        .ok()?
-        .captures(&slug)
-        .and_then(|capture| capture.get(1))
-        .map(|value| value.as_str());
-    Some(match year {
-        Some(year) => format!("{base}-{year}"),
-        None => base.to_string(),
-    })
+    let (base, number) = slug.rsplit_once("-episode-")?;
+    let parts = number.split('-');
+    (!base.is_empty()
+        && parts.clone().count() <= 2
+        && parts
+            .into_iter()
+            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
+    .then(|| base.to_string())
 }
 
 fn image_from_element(element: ElementRef<'_>) -> Option<ImageRequest> {
@@ -936,6 +978,47 @@ manatan_sdk::export_extension!(manatan_sdk::Extension::new().video("asianctv", A
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_lists_main_cards_and_their_pagination() {
+        let sidebar = r#"<div class="content-right"><a href="https://asianctv.in/series/other/">Other</a><a class="next">Next</a></div>"#;
+        let empty =
+            parse_catalog_page(&format!(r#"<div class="content-left"></div>{sidebar}"#)).unwrap();
+        assert!(empty.entries.is_empty());
+        assert!(!empty.has_next_page);
+        let html = format!(
+            r#"<div class="content-left"><ul class="list-episode-item">
+          <li><a href="/series/example/"><img data-original="/example.jpg"><span>1</span><h3>Example</h3></a></li>
+          </ul><a class="next page-numbers">Next</a></div>{sidebar}"#
+        );
+        let page = parse_catalog_page(&html).unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].title, "Example");
+        assert!(page.entries[0].cover.is_some());
+        assert!(page.has_next_page);
+    }
+
+    #[test]
+    fn separates_synopsis_from_labeled_metadata() {
+        let html = r#"<div class="details"><div class="info"><h1>Drama</h1>
+        <p><span>Description:</span></p><p>First paragraph.</p><p>Second paragraph.</p>
+        <p><span>Country:</span>Example</p><p><span>Status:</span> <a>Completed</a></p></div></div>"#;
+        let item = parse_details(html, "drama").unwrap();
+        assert_eq!(
+            item.description.as_deref(),
+            Some("First paragraph.\n\nSecond paragraph.")
+        );
+        assert_eq!(item.status, Some(json!("COMPLETED")));
+        let item = parse_details(r#"<div class="details"><div class="info"><h1>Drama</h1><p><span>Status:</span>Ongoing</p></div></div>"#, "drama").unwrap();
+        assert_eq!(item.status, Some(json!("ONGOING")));
+        assert!(item.description.is_none());
+    }
+
+    #[test]
+    fn rejects_nested_episode_paths() {
+        assert!(episode_to_series_slug("https://asianctv.in/example-episode-1/other").is_none());
+        assert!(episode_to_series_slug("https://example.org/example-episode-1/").is_none());
+    }
 
     #[test]
     fn parses_series_details_episodes_and_player() {

@@ -48,7 +48,13 @@ pub fn byse_response(
         .ok_or_else(|| Error::new("Byse did not publish its player frame"))?;
     let frame_url = Url::parse(frame).map_err(|e| Error::new(e.to_string()))?;
     if frame_url.scheme() != "https"
-        || frame_url.host_str() != Some("n1mwq.org")
+        || !matches!(
+            frame_url.host_str(),
+            Some("n1mwq.org" | "fpgvjbo5k8c8rd.org")
+        )
+        || frame_url.port_or_known_default() != Some(443)
+        || !frame_url.username().is_empty()
+        || frame_url.password().is_some()
         || !frame_url.path().ends_with(&format!("/{code}"))
     {
         return Err(Error::new("Byse returned an unexpected player frame"));
@@ -229,7 +235,7 @@ fn validate_voe_redirect(embed_url: &str, redirect: &Url) -> Result<()> {
     if redirect.scheme() != "https"
         || !matches!(
             redirect.host_str(),
-            Some("derricknationtop.com" | "arianathankspecial.com")
+            Some("derricknationtop.com" | "arianathankspecial.com" | "allisonargueworker.com")
         )
         || redirect.port_or_known_default() != Some(443)
         || !redirect.username().is_empty()
@@ -331,7 +337,11 @@ mod tests {
     #[test]
     fn voe_accepts_current_player_alias_and_preserves_video_identity() {
         let embed = "https://voe.sx/e/etf4dkni7yaq";
-        for host in ["derricknationtop.com", "arianathankspecial.com"] {
+        for host in [
+            "derricknationtop.com",
+            "arianathankspecial.com",
+            "allisonargueworker.com",
+        ] {
             assert!(validate_voe_redirect(
                 embed,
                 &Url::parse(&format!("https://{host}/e/etf4dkni7yaq")).unwrap()

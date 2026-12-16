@@ -14,3 +14,4 @@ manatan-common.workspace = true
 serde_json.workspace = true
 url.workspace = true
 regex.workspace = true
+chrono.workspace = true

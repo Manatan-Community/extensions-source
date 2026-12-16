@@ -137,6 +137,46 @@ impl WitAnime {
         Ok(candidates)
     }
 
+    fn resolve_player(
+        &self,
+        watch: &str,
+        stream: &VideoStream,
+        result: &WebViewExtractResponse,
+    ) -> Result<Vec<VideoStream>> {
+        let value = result.value.as_ref().unwrap_or(&Value::Null);
+        let embed = select_player_embed(
+            value,
+            result.captured_requests.iter().flat_map(|r| {
+                std::iter::once(r.url.as_str())
+                    .chain(std::iter::once(r.frame_url.as_str()))
+                    .chain(
+                        r.headers
+                            .iter()
+                            .filter(|(name, _)| name.eq_ignore_ascii_case("referer"))
+                            .map(|(_, value)| value.as_str()),
+                    )
+            }),
+        )
+        .ok_or_else(|| {
+            Error::new(
+                "WIT ANIME could not authorize this server; complete its verification in WebView",
+            )
+        })?;
+        let candidate = PlayerCandidate {
+            name: stream.name.clone().unwrap_or_else(|| "WIT ANIME".into()),
+            url: canonical_player_url(embed),
+            referer: Some(watch.to_string()),
+        };
+        let mut resolved = self.capture_player(&candidate, watch)?;
+        if resolved.is_empty() {
+            return Err(Error::new("WIT ANIME server did not expose playable media"));
+        }
+        for video in &mut resolved {
+            video.quality = stream.quality.clone();
+        }
+        Ok(resolved)
+    }
+
     fn capture_player(
         &self,
         candidate: &PlayerCandidate,
@@ -164,43 +204,50 @@ impl WitAnime {
             {
                 let final_url = response.final_url().to_string();
                 if response.status() == 200 {
-                    if let Some(url) =
-                        hgcloud_config_manifest(response.text()?, &candidate.url, &final_url)?
-                    {
+                    let urls = hgcloud_manifests(response.text()?, &candidate.url, &final_url)?;
+                    if !urls.is_empty() {
                         let origin = Url::parse(&final_url)
                             .map_err(url_error)?
                             .origin()
                             .ascii_serialization();
-                        return Ok(vec![VideoStream {
-                            url,
-                            name: Some(candidate.name.clone()),
-                            format: Some("hls".into()),
-                            is_hls: true,
-                            requires_proxy: true,
-                            initialized: true,
-                            headers: [
-                                ("Referer".into(), final_url),
-                                ("Origin".into(), origin),
-                                (
-                                    "User-Agent".into(),
-                                    manatan_sdk::client::BROWSER_USER_AGENT.into(),
-                                ),
-                            ]
+                        return Ok(urls
                             .into_iter()
-                            .collect(),
-                            segment_processing: Some(SegmentProcessing {
-                                rewrite_playlist: true,
-                                rules: vec![SegmentRule {
-                                    resource_types: vec![MediaResourceKind::Segment],
-                                    host_patterns: vec!["*.tiktokcdn.com".into()],
-                                    auto_detect_media_offset: true,
-                                    probe_bytes: Some(64 * 1024),
+                            .enumerate()
+                            .map(|(index, url)| VideoStream {
+                                url,
+                                name: Some(if index == 0 {
+                                    candidate.name.clone()
+                                } else {
+                                    format!("{} (alternate)", candidate.name)
+                                }),
+                                format: Some("hls".into()),
+                                is_hls: true,
+                                requires_proxy: true,
+                                initialized: true,
+                                headers: [
+                                    ("Referer".into(), final_url.clone()),
+                                    ("Origin".into(), origin.clone()),
+                                    (
+                                        "User-Agent".into(),
+                                        manatan_sdk::client::BROWSER_USER_AGENT.into(),
+                                    ),
+                                ]
+                                .into_iter()
+                                .collect(),
+                                segment_processing: Some(SegmentProcessing {
+                                    rewrite_playlist: true,
+                                    rules: vec![SegmentRule {
+                                        resource_types: vec![MediaResourceKind::Segment],
+                                        host_patterns: vec!["*.tiktokcdn.com".into()],
+                                        auto_detect_media_offset: true,
+                                        probe_bytes: Some(64 * 1024),
+                                        ..Default::default()
+                                    }],
                                     ..Default::default()
-                                }],
+                                }),
                                 ..Default::default()
-                            }),
-                            ..Default::default()
-                        }]);
+                            })
+                            .collect());
                     }
                 }
             }
@@ -326,7 +373,13 @@ impl VideoSource for WitAnime {
         if query.trim().is_empty() {
             self.popular(page)
         } else {
-            self.current_page(page, Some(query))
+            let result = self.current_page(page, Some(query.trim()))?;
+            if result.entries.is_empty() {
+                if let Some(alias) = current::search_alias(query) {
+                    return self.current_page(page, Some(alias));
+                }
+            }
+            Ok(result)
         }
     }
     fn refresh_episodes(
@@ -386,35 +439,13 @@ impl VideoSource for WitAnime {
         }
         let watch = current::url(&episode.key)?;
         let result = self.current_browser(&watch, Some(&stream))?;
-        let value = result.value.unwrap_or(Value::Null);
-        let embed = select_player_embed(
-            &value,
-            result.captured_requests.iter().flat_map(|r| {
-                std::iter::once(r.url.as_str())
-                    .chain(std::iter::once(r.frame_url.as_str()))
-                    .chain(
-                        r.headers
-                            .iter()
-                            .filter(|(name, _)| name.eq_ignore_ascii_case("referer"))
-                            .map(|(_, value)| value.as_str()),
-                    )
-            }),
-        )
-        .ok_or_else(|| {
-            Error::new(
-                "WIT ANIME could not authorize this server; complete its verification in WebView",
-            )
-        })?;
-        let candidate = PlayerCandidate {
-            name: stream.name.unwrap_or_else(|| "WIT ANIME".into()),
-            url: canonical_player_url(embed),
-            referer: Some(watch.clone()),
-        };
-        self.capture_player(&candidate, &watch)?
+        Ok(self
+            .resolve_player(&watch, &stream, &result)?
             .into_iter()
-            .next()
-            .map(Some)
-            .ok_or_else(|| Error::new("WIT ANIME server did not expose playable media"))
+            .next())
+    }
+    fn handle_url(&mut self, value: &str) -> Result<Option<manatan_sdk::UrlResolveResult>> {
+        Ok(current::resolve_link(value))
     }
     fn item_url(&mut self, item: &CatalogItem) -> Result<Option<String>> {
         Ok(Some(current::url(&item.key)?))
@@ -875,16 +906,22 @@ fn streams_from_capture(
         .collect())
 }
 
-// The hoster's player publishes a same-origin HLS entry before checking
+// The hoster's player publishes HLS choices before checking
 // browser codec support. Read that data without executing its packed script.
 fn hgcloud_config_manifest(
     html: &str,
     requested_url: &str,
     final_url: &str,
 ) -> Result<Option<String>> {
+    Ok(hgcloud_manifests(html, requested_url, final_url)?
+        .into_iter()
+        .next())
+}
+
+fn hgcloud_manifests(html: &str, requested_url: &str, final_url: &str) -> Result<Vec<String>> {
     let requested = Url::parse(requested_url).map_err(url_error)?;
     if !matches!(requested.host_str(), Some("hgcloud.to" | "audinifer.com")) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let base = Url::parse(final_url).map_err(url_error)?;
     if base.scheme() != "https"
@@ -903,16 +940,37 @@ fn hgcloud_config_manifest(
         )));
     }
     let Ok(unpacked) = manatan_common::video::unpack_player(html) else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let regex =
         Regex::new(r#"(?:var|let|const)\s+links\s*=\s*(\{[^;]*\})"#).map_err(regex_error)?;
     let Some(capture) = regex.captures(&unpacked) else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let links: Value = serde_json::from_str(&capture[1])?;
+    // Prefer the provider's media playlist. The image-backed mirror can
+    // return successful placeholder images for entire ten-second segments.
+    // A player may skip those holes, but an offline copy must be complete.
+    let mut urls = Vec::new();
+    if let Some(url) = links
+        .get("hls2")
+        .and_then(Value::as_str)
+        .and_then(|raw| Url::parse(raw).ok())
+        .filter(|url| {
+            url.scheme() == "https"
+                && url.port().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url
+                    .host_str()
+                    .is_some_and(|h| h.ends_with(".premilkyway.com"))
+                && url.path().ends_with(".m3u8")
+        })
+    {
+        urls.push(url.into());
+    }
     let Some(raw) = links.get("hls4").and_then(Value::as_str) else {
-        return Ok(None);
+        return Ok(urls);
     };
     let url = base.join(raw).map_err(url_error)?;
     if url.scheme() != "https"
@@ -924,7 +982,10 @@ fn hgcloud_config_manifest(
             "HGCloud manifest must remain on its authorized player origin",
         ));
     }
-    Ok(Some(url.into()))
+    if !urls.iter().any(|s| s == url.as_str()) {
+        urls.push(url.into());
+    }
+    Ok(urls)
 }
 
 fn element_target_url(element: ElementRef<'_>) -> Option<String> {
@@ -1469,6 +1530,33 @@ mod tests {
             candidates[0].url,
             "https://yonaplay.net/embed.php?id=18879&apiKey=23a97133-caf3-4eb4-9466-93d0a4ff8198"
         );
+    }
+
+    #[test]
+    fn prefers_the_media_playlist_only_on_approved_cdn_hosts() {
+        let select = |candidate: &str| {
+            let html = r#"eval(function(p,a,c,k,e,d){return p}('0 1={"2":"/stream/clip/master.m3u8","3":"CANDIDATE"};',4,4,'var|links|hls4|hls2'.split('|')))"#
+                .replace("CANDIDATE", candidate);
+            hgcloud_manifests(
+                &html,
+                "https://hgcloud.to/e/clip",
+                "https://audinifer.com/e/clip",
+            )
+            .unwrap()
+        };
+        let primary = "https://cdn.premilkyway.com/clip/master.m3u8?quality=high";
+        let alternate = "https://audinifer.com/stream/clip/master.m3u8";
+        assert_eq!(select(primary), [primary, alternate]);
+        for invalid in [
+            "http://cdn.premilkyway.com/list.m3u8",
+            "https://cdn.premilkyway.com.example.org/list.m3u8",
+            "https://notpremilkyway.com/list.m3u8",
+            "https://cdn.premilkyway.com:8443/list.m3u8",
+            "https://user@cdn.premilkyway.com/list.m3u8",
+            "https://cdn.premilkyway.com/clip.html",
+        ] {
+            assert_eq!(select(invalid), [alternate]);
+        }
     }
 
     #[test]

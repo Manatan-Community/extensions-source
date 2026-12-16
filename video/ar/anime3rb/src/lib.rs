@@ -196,7 +196,11 @@ fn page_ready_script(value: &str) -> Result<String> {
     } else {
         r#"!document.title.includes('Just a moment') && Array.from(document.querySelectorAll("a[href*='/titles/']")).some(link => { try { const parts = new URL(link.href, location.href).pathname.split('/').filter(Boolean); return parts.length === 2 && parts[0] === 'titles' && parts[1] !== 'list'; } catch (_) { return false; } })"#
     };
-    Ok(script.to_string())
+    // Allow automatic verification to finish. A persistent challenge cannot
+    // satisfy the normal content selectors, so return it for the app's WebView UI.
+    Ok(format!(
+        r#"({script}) || (performance.now() >= 5000 && (document.title.toLowerCase().includes('just a moment') || !!window._cf_chl_opt || !!document.querySelector('form#challenge-form')))"#
+    ))
 }
 
 impl VideoSource for Anime3rb {
@@ -284,8 +288,31 @@ impl VideoSource for Anime3rb {
 
     fn handle_url(&mut self, value: &str) -> Result<Option<UrlResolveResult>> {
         let url = Url::parse(value).map_err(url_error)?;
-        if url.scheme() != "https" || url.host_str() != Some("anime3rb.com") {
+        if url.origin() != Url::parse(BASE).map_err(url_error)?.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
             return Ok(None);
+        }
+        if let Some(key) = episode_key(url.path()) {
+            let slug = episode_slug_from_key(&key)?;
+            let Some(parent) = item_key(&format!("/titles/{slug}")) else {
+                return Ok(None);
+            };
+            let number = episode_number_from_key(&key);
+            return Ok(Some(UrlResolveResult {
+                item: Some(CatalogItem::new(parent, "Anime3rb")),
+                episode_key: Some(key.clone()),
+                video_episode: Some(VideoEpisode {
+                    url: Some(episode_url_from_key(&key)?),
+                    title: number.map(|n| format!("الحلقة {n}")),
+                    episode_number: number,
+                    language: Some("ar".to_string()),
+                    key,
+                    ..VideoEpisode::default()
+                }),
+                ..UrlResolveResult::default()
+            }));
         }
         if let Some(key) = item_key(url.path()) {
             return Ok(Some(UrlResolveResult {
@@ -307,7 +334,10 @@ fn persistent_session() -> WebViewSession {
 
 fn is_challenge(html: &str) -> bool {
     let lower = html.to_ascii_lowercase();
-    lower.contains("just a moment") || lower.contains("_cf_chl_opt") || lower.contains("cf-chl-")
+    lower.contains("just a moment")
+        || lower.contains("id=\"challenge-form\"")
+        || lower.contains("_cf_chl_opt")
+        || lower.contains("cf-chl-")
 }
 
 fn cloudflare_error() -> Error {
@@ -637,7 +667,7 @@ fn episode_key(path: &str) -> Option<String> {
         && segments[2]
             .parse::<f32>()
             .ok()
-            .is_some_and(|number| number > 0.0)
+            .is_some_and(|number| number.is_finite() && number > 0.0)
     {
         Some(format!("/episode/{}/{}", segments[1], segments[2]))
     } else {
@@ -909,6 +939,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(player, "https://video.vid3rb.com/player/abc?token=one");
+    }
+
+    #[test]
+    fn resolves_canonical_episode_and_parent() {
+        let mut source = Anime3rb::default();
+        let link = source
+            .handle_url("https://anime3rb.com/episode/one-piece/2.5/?ref=test#player")
+            .unwrap()
+            .unwrap();
+        assert_eq!(link.item.unwrap().key, "/titles/one-piece");
+        let episode = link.video_episode.unwrap();
+        assert_eq!(episode.episode_number, Some(2.5));
+        assert_eq!(link.episode_key.as_deref(), Some("/episode/one-piece/2.5"));
+        assert_eq!(
+            episode.url.as_deref(),
+            Some("https://anime3rb.com/episode/one-piece/2.5")
+        );
+        assert!(source
+            .handle_url("https://anime3rb.com/titles/one-piece")
+            .unwrap()
+            .unwrap()
+            .episode_key
+            .is_none());
+        for url in [
+            "https://anime3rb.com/episode/one-piece/0",
+            "https://anime3rb.com/episode/one-piece/inf",
+            "https://anime3rb.com:444/episode/one-piece/2",
+            "https://example.test/episode/one-piece/2",
+        ] {
+            assert!(source.handle_url(url).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn verification_can_finish_each_page_wait() {
+        for path in [
+            "/",
+            "/titles/list",
+            "/search?q=abc",
+            "/titles/one-piece",
+            "/episode/one-piece/2",
+        ] {
+            let script = page_ready_script(&format!("{BASE}{path}")).unwrap();
+            assert!(script.contains("form#challenge-form"));
+            assert!(script.contains("window._cf_chl_opt"));
+        }
+        assert!(is_challenge(r#"<form id="challenge-form"></form>"#));
     }
 
     #[test]

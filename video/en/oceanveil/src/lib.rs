@@ -113,6 +113,33 @@ fn title(row: &Value, data: &Value) -> Result<CatalogItem> {
     );
     Ok(i)
 }
+// The additions feed orders by series launch. Use the provider's current
+// episode pointer, since the episode list also contains scheduled releases.
+fn order_by_update(data: &mut Value) {
+    let timestamp = |row: &Value| {
+        chrono::DateTime::parse_from_rfc3339(row["attributes"]["startAt"].as_str()?)
+            .ok()
+            .map(|date| date.timestamp_millis())
+    };
+    let dates: std::collections::HashMap<_, _> = data["included"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["type"] == "animeEpisode")
+        .filter_map(|row| Some((row["id"].as_str()?.to_owned(), timestamp(row)?)))
+        .collect();
+    if let Some(titles) = data["data"].as_array_mut() {
+        titles.sort_by_cached_key(|row| {
+            let episode = &row["attributes"]["newEpisodeId"];
+            let key = episode
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| episode.to_string());
+            std::cmp::Reverse(dates.get(&key).copied().or_else(|| timestamp(row)))
+        });
+    }
+}
+
 fn login_action() -> AuthenticationState {
     AuthenticationState{message:Some("Sign in to OceanVeil on its website. Subscription and regional restrictions still apply; DRM-protected titles require the official player.".into()),action:Some(AuthenticationAction::WebView{url:format!("{BASE}/user/login"),profile:"oceanveil".into(),cookie_url:Some(BASE.into()),completion:AuthenticationWebViewCompletion{required_cookie_names:vec!["auth._token.local".into()],..Default::default()}}),..Default::default()}
 }
@@ -122,8 +149,8 @@ fn player_request(player_url: String) -> WebViewExtractRequest {
             cookie_url: Some(BASE.into()),
             session: Some(WebViewSession { id: "oceanveil".into(), ..Default::default() }),
             wait_until: Some(WebViewWaitUntil::DomReady),
-            wait_for_script: Some(r"performance.getEntriesByType('resource').some(r => /\/v1\/video\.m3u8(?:\?|$)/.test(r.name)) || performance.now() > 20000".into()),
-            script: "({ready: !!document.querySelector('video')})".into(),
+            wait_for_script: Some(r"/* manatan:expression */ performance.getEntriesByType('resource').some(r => /\/v1\/video\.m3u8(?:\?|$)/.test(r.name)) || performance.now() > 20000".into()),
+            script: "/* manatan:expression */ ({ready: !!document.querySelector('video')})".into(),
             timeout_ms: Some(30000),
             cookies: true,
             headless: Some(true),
@@ -154,7 +181,10 @@ impl OceanVeil {
         Ok(data)
     }
     fn browse(&self, q: &str, page: u32, latest: bool) -> Result<Paged<CatalogItem>> {
-        let data = self.catalog(latest)?;
+        let mut data = self.catalog(latest)?;
+        if latest {
+            order_by_update(&mut data);
+        }
         let q = q.to_lowercase();
         let items: Vec<_> = rows(&data)?
             .iter()
@@ -295,7 +325,7 @@ impl OceanVeil {
             });
         }
         if streams.is_empty() {
-            return Err(Error::new("OceanVeil did not authorize a full episode. Sign in through source settings, check your subscription and region, or open the official player. Previews are not returned as full episodes."));
+            return Err(Error::new("[video_access:denied] OceanVeil did not authorize a full episode. Sign in through source settings, check your subscription and region, or open the official player. Previews are not returned as full episodes."));
         }
         Ok(streams)
     }
@@ -353,11 +383,11 @@ impl VideoSource for OceanVeil {
             .ok_or_else(|| Error::new("OceanVeil episode not found"))?;
         if current.extra.get("accessibleInCountry") == Some(&Value::Bool(false)) {
             return Err(Error::new(
-                "OceanVeil does not make this episode available in your region.",
+                "[video_access:region] OceanVeil does not make this episode available in your region.",
             ));
         }
         if current.extra.get("drmRequired") == Some(&Value::Bool(true)) {
-            return Err(Error::new("This OceanVeil title requires DRM. Open its official player; native playback is not supported for DRM-protected titles."));
+            return Err(Error::new("[video_access:drm] This OceanVeil title requires DRM. Open its official player; native playback is not supported for DRM-protected titles."));
         }
         if current
             .extra
@@ -368,6 +398,9 @@ impl VideoSource for OceanVeil {
             return Err(Error::new(
                 "OceanVeil DRM metadata is missing; playback cannot safely proceed.",
             ));
+        }
+        if !self.authentication_status()?.authenticated {
+            return Err(Error::new("[video_access:login] Sign in through the OceanVeil account button in Video Sources before playing an episode."));
         }
         let response: WebViewExtractResponse = browser::extract(&player_request(
             current
@@ -390,7 +423,7 @@ impl VideoSource for OceanVeil {
             }
             let playlist = request.send()?;
             if playlist.status() == 401 || playlist.status() == 403 {
-                return Err(Error::new("OceanVeil playback authorization expired or was denied. Sign in again and check your subscription and region."));
+                return Err(Error::new("[video_access:denied] OceanVeil playback authorization expired or was denied. Sign in again and check your subscription and region."));
             }
             if playlist.status() != 200 || !playlist.text()?.trim_start().starts_with("#EXTM3U") {
                 return Err(Error::new("OceanVeil did not return an authorized HLS playlist. Open the official player or retry."));
@@ -401,7 +434,7 @@ impl VideoSource for OceanVeil {
     fn authentication_status(&mut self) -> Result<AuthenticationState> {
         let response:WebViewExtractResponse=browser::extract(&WebViewExtractRequest{
             url:format!("{BASE}/lp"),session:Some(WebViewSession{id:"oceanveil".into(),..Default::default()}),
-            script:r#"(async () => {
+            script:r#"/* manatan:expression */ (async () => {
                 const cookie = document.cookie.split('; ').find(c => c.startsWith('auth._token.local='));
                 if (!cookie) return {authenticated:false};
                 let token = decodeURIComponent(cookie.slice(cookie.indexOf('=')+1));
@@ -478,10 +511,26 @@ impl VideoSource for OceanVeil {
         if numeric(id).is_err() {
             return Ok(None);
         }
-        let mut i = CatalogItem::new(id, "");
-        i.url = Some(format!("{BASE}/anime_titles/{id}"));
+        let data = self.catalog(false)?;
+        let Some(row) = rows(&data)?.iter().find(|row| row["id"] == id) else {
+            return Ok(None);
+        };
+        let episode = if let Some((_, key)) = url.query_pairs().find(|(name, _)| name == "episode")
+        {
+            let Some(episode) = Self::episode_rows(&data, id)?
+                .into_iter()
+                .find(|episode| episode.key == key)
+            else {
+                return Ok(None);
+            };
+            Some(episode)
+        } else {
+            None
+        };
         Ok(Some(UrlResolveResult {
-            item: Some(i),
+            item: Some(title(row, &data)?),
+            episode_key: episode.as_ref().map(|episode| episode.key.clone()),
+            video_episode: episode,
             ..Default::default()
         }))
     }
@@ -495,6 +544,39 @@ manatan_sdk::export_extension!(extension());
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn latest_uses_current_episode_instead_of_future_releases() {
+        let mut data = json!({
+            "data":[
+                {"id":"1","attributes":{"startAt":"2026-01-02T00:00:00Z","newEpisodeId":11}},
+                {"id":"2","attributes":{"startAt":"2026-01-01T00:00:00Z","newEpisodeId":"21"}},
+                {"id":"3","attributes":{"startAt":"2026-01-03T00:00:00Z"}}
+            ],
+            "included":[
+                {"type":"animeEpisode","id":"11","attributes":{"startAt":"2026-01-02T00:00:00Z"}},
+                {"type":"animeEpisode","id":"12","attributes":{"startAt":"2030-01-02T00:00:00Z"}},
+                {"type":"animeEpisode","id":"21","attributes":{"startAt":"2026-01-04T00:00:00Z"}}
+            ]
+        });
+        order_by_update(&mut data);
+        let ids: Vec<_> = rows(&data)
+            .unwrap()
+            .iter()
+            .map(|row| id(row).unwrap())
+            .collect();
+        assert_eq!(ids, ["2", "3", "1"]);
+    }
+
+    #[test]
+    fn player_checks_use_direct_webview_expressions() {
+        let request = player_request(format!("{BASE}/anime_titles/1?episode=2"));
+        assert!(request.script.starts_with("/* manatan:expression */"));
+        assert!(request
+            .wait_for_script
+            .unwrap()
+            .starts_with("/* manatan:expression */"));
+    }
+
     #[test]
     fn browser_cookie_scope_matches_player_origin_and_profile() {
         let request = player_request(format!("{BASE}/anime_titles/1?episode=2"));

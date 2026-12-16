@@ -2,14 +2,14 @@
 
 Original implementation by Manatan Community.
 
-Supports the public non-mature catalog, local title search, recent additions,
+Supports the public non-mature catalog, local title search, latest episode updates,
 details, covers, and newest-first episode lists. Regional and subscription
 metadata are preserved. The public bulk catalog is used for browsing because
 the site's separate search and detail endpoints require authentication.
 
 ## Authentication and playback limitations
 
-Use source settings to sign in through OceanVeil's official website. The login
+In Browse → Video Sources, select the account icon beside OceanVeil to sign in on its official website. This requires a Manatan build with video source accounts and direct WebView expression support. The login
 and player share a persistent, source-scoped browser profile. The official
 player performs playback authorization; credentials are not entered or stored
 by the extension. Only the requested episode's full, non-DRM HLS playlist is

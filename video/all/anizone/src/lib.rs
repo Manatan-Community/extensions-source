@@ -110,9 +110,10 @@ impl AniZoneSource {
     }
 
     fn subtitle_count(&self) -> usize {
-        context::preference::<i64>(PREF_SUBTITLE_COUNT)
+        context::preference::<Value>(PREF_SUBTITLE_COUNT)
             .ok()
             .flatten()
+            .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()))
             .unwrap_or(2)
             .clamp(1, 20) as usize
     }
@@ -218,6 +219,9 @@ impl AniZoneSource {
 
     fn hydrate_listings(&self, parsed: ListingPage) -> Result<Paged<CatalogItem>> {
         self.ensure_safe_search()?;
+        if parsed.entries.is_empty() {
+            return Ok(Paged::new(Vec::new(), parsed.has_next_page));
+        }
         let requests = parsed
             .entries
             .iter()
@@ -231,6 +235,7 @@ impl AniZoneSource {
             .collect();
         let responses = Client::send_many(requests, 3);
         let mut entries = Vec::new();
+        let mut received_details = false;
         for (listing, response) in parsed.entries.into_iter().zip(responses) {
             let Ok(response) = response.and_then(Response::error_for_status) else {
                 continue;
@@ -238,6 +243,7 @@ impl AniZoneSource {
             let Ok(body) = response.text() else {
                 continue;
             };
+            received_details = true;
             let Ok(mut details) = parse_safe_details(body, &listing.slug, &self.title_key()) else {
                 continue;
             };
@@ -245,6 +251,11 @@ impl AniZoneSource {
                 details.cover = listing.cover;
             }
             entries.push(details);
+        }
+        if !received_details {
+            return Err(Error::new(
+                "AniZone could not load any series details. Please retry.",
+            ));
         }
         Ok(Paged::new(entries, parsed.has_next_page))
     }
@@ -451,7 +462,7 @@ impl AniZoneSource {
             subtitle_count,
             load_all,
         );
-        let parsed = self
+        let mut parsed = self
             .fetch_playlist(&source.url, episode_url)
             .ok()
             .and_then(|body| parse_hls_master(&body, &source.url).ok())
@@ -462,6 +473,11 @@ impl AniZoneSource {
             }
         }
         subtitles = filter_subtitles(subtitles, preferred_subtitle, subtitle_count, load_all);
+        prefer_language(
+            &mut parsed.audio_tracks,
+            &self.string_pref(PREF_AUDIO, "jpn"),
+        );
+        prefer_language(&mut subtitles, preferred_subtitle);
         let headers = media_headers(episode_url);
         if parsed.variants.is_empty() {
             return Ok(vec![VideoStream {
@@ -591,6 +607,13 @@ impl VideoSource for AniZoneSource {
     }
 
     fn search(&mut self, query: &str, page: u32, filters: &Value) -> Result<Paged<CatalogItem>> {
+        if let Some((slug, _)) = parse_anizone_url(query.trim())? {
+            if page > 1 {
+                return Ok(Paged::new(Vec::new(), false));
+            }
+            let (item, _) = self.fetch_safe_details(&slug)?;
+            return Ok(Paged::new(vec![item], false));
+        }
         let sort = filters
             .get("sort")
             .and_then(Value::as_str)
@@ -889,7 +912,17 @@ fn parse_livewire_items_page(
                 return None;
             }
             let x_data = element.value().attr("x-data")?;
-            let items = extract_json_value(x_data, "items")?.as_array()?.clone();
+            // Empty search results use a literal array instead of JSON.parse.
+            let items = match extract_json_value(x_data, "items") {
+                Some(value) => value.as_array()?.clone(),
+                None if x_data
+                    .lines()
+                    .any(|line| line.trim().trim_end_matches(',').trim_end() == "items: []") =>
+                {
+                    Vec::new()
+                }
+                None => return None,
+            };
             let next_cursor = extract_js_string(x_data, "nextCursor");
             let has_more = extract_js_bool(x_data, "hasMore").unwrap_or(false);
             let sort = snapshot_value
@@ -1518,6 +1551,29 @@ fn select_servers(
         .collect()
 }
 
+fn prefer_language(tracks: &mut [MediaTrack], code: &str) {
+    let label = language_label(code);
+    if label.is_empty() {
+        return;
+    }
+    let selected = tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, track)| {
+            [track.language.as_deref(), track.label.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|value| contains_language(value, code, label))
+        })
+        .min_by_key(|(_, track)| !track.is_default)
+        .map(|(index, _)| index);
+    if let Some(selected) = selected {
+        for (index, track) in tracks.iter_mut().enumerate() {
+            track.is_default = index == selected;
+        }
+    }
+}
+
 fn filter_subtitles(
     tracks: Vec<MediaTrack>,
     preferred: &str,
@@ -2077,14 +2133,13 @@ fn preferences() -> Vec<PreferenceDefinition> {
             summary: Some("May make playback startup slower.".to_string()),
             default: false,
         },
-        PreferenceDefinition::Number {
+        PreferenceDefinition::Select {
             key: PREF_SUBTITLE_COUNT.to_string(),
             title: "Subtitle track count".to_string(),
-            summary: Some("Maximum tracks when load-all is disabled.".to_string()),
-            default: 2,
-            min: 1,
-            max: 20,
-            step: 1,
+            options: (1..=20)
+                .map(|n| option(&n.to_string(), &n.to_string()))
+                .collect(),
+            default: "2".to_string(),
         },
     ]
 }
@@ -2259,6 +2314,44 @@ mod tests {
         assert_eq!(page.entries[0].slug, "safe1234");
         assert!(page.entries[0].cover.is_some());
         assert!(page.has_next_page);
+    }
+
+    #[test]
+    fn preferred_language_preserves_order_and_unavailable_fallback() {
+        let mut tracks = [
+            MediaTrack {
+                language: Some("ar".into()),
+                is_default: true,
+                ..MediaTrack::default()
+            },
+            MediaTrack {
+                language: Some("en".into()),
+                ..MediaTrack::default()
+            },
+        ];
+        prefer_language(&mut tracks, "eng");
+        assert!(!tracks[0].is_default && tracks[1].is_default);
+        prefer_language(&mut tracks, "jpn");
+        assert!(tracks[1].is_default);
+    }
+
+    #[test]
+    fn empty_catalog_requires_an_explicit_empty_array() {
+        let html = include_str!("../fixtures/catalog-livewire.html");
+        let start = html.find("items: JSON.parse").unwrap();
+        let end = html[start..].find('\n').unwrap() + start;
+        let empty = format!("{}items: [],{}", &html[..start], &html[end..])
+            .replace("hasMore: true", "hasMore: false");
+        let (_, page) = parse_livewire_items_page(&empty, "pages.anime-index").unwrap();
+        assert!(page.items.is_empty());
+        assert!(!page.has_more);
+        for invalid in ["", "items: null,", "items: [broken],"] {
+            assert!(parse_livewire_items_page(
+                &empty.replace("items: [],", invalid),
+                "pages.anime-index"
+            )
+            .is_err());
+        }
     }
 
     #[test]

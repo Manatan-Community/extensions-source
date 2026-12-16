@@ -176,27 +176,60 @@ impl ReAnime {
         episode: &VideoEpisode,
     ) -> Result<Vec<VideoHoster>> {
         validate_episode(&item.key, episode)?;
-        Ok(hosters_from_servers(
-            item,
-            episode,
-            self.player_servers(&item.key, episode)?,
-        ))
+        let mut hosters =
+            hosters_from_servers(item, episode, self.player_servers(&item.key, episode)?);
+        // Manatan resolves the first hoster for default playback and batch downloads.
+        // Keep explicit choices available without silently changing their server.
+        for (lang, label) in [("dub", "Dub"), ("sub", "Sub")] {
+            if candidates(&hosters, lang).len() > 1 {
+                hosters.insert(
+                    0,
+                    VideoHoster {
+                        key: format!("auto:{lang}"),
+                        name: format!("Auto - English {label}"),
+                        lazy: true,
+                        ..VideoHoster::default()
+                    },
+                );
+            }
+        }
+        // A dub-only fallback group must not displace a single subtitled server.
+        hosters.sort_by_key(|h| !h.key.ends_with(":sub"));
+        Ok(hosters)
     }
 
-    fn resolve_hoster(&self, hoster: &VideoHoster, language: &str) -> Result<Vec<VideoStream>> {
-        let player_url = hoster
-            .url
-            .as_deref()
-            .ok_or_else(|| Error::new("ReAnime hoster URL is missing"))?;
-        match download::resolve(player_url, language, &hoster.name) {
-            Ok(stream) => Ok(vec![stream]),
-            Err(download_error) => self.capture_stream(player_url, language).map_err(|_| {
-                Error::new(format!(
-                    "ReAnime could not load {}: {download_error}",
-                    hoster.name
-                ))
-            }),
+    fn resolve_hoster(
+        &self,
+        hosters: &[VideoHoster],
+        selected: &VideoHoster,
+    ) -> Result<Vec<VideoStream>> {
+        let language = selected
+            .key
+            .rsplit(':')
+            .next()
+            .filter(|v| matches!(*v, "sub" | "dub"))
+            .ok_or_else(|| Error::new("invalid ReAnime hoster"))?;
+        let choices = if selected.key.starts_with("auto:") {
+            candidates(hosters, language)
+        } else {
+            vec![selected]
+        };
+        for hoster in &choices {
+            if let Some(url) = &hoster.url {
+                if let Ok(stream) = download::resolve(url, language, &hoster.name) {
+                    return Ok(vec![stream]);
+                }
+            }
         }
+        if let Some(url) = choices.first().and_then(|h| h.url.as_deref()) {
+            if let Ok(streams) = self.capture_stream(url, language) {
+                return Ok(streams);
+            }
+        }
+        Err(Error::new(format!(
+            "ReAnime: no playable file or HLS stream for {}. Try another server.",
+            selected.name
+        )))
     }
 
     fn capture_stream(&self, player_url: &str, language: &str) -> Result<Vec<VideoStream>> {
@@ -286,13 +319,7 @@ impl VideoSource for ReAnime {
             .find(|hoster| hoster.key.ends_with(":sub"))
             .or_else(|| hosters.first())
             .ok_or_else(|| Error::new("ReAnime episode has no playable server"))?;
-        let language = hoster
-            .key
-            .rsplit(':')
-            .next()
-            .filter(|value| matches!(*value, "sub" | "dub"))
-            .ok_or_else(|| Error::new("invalid ReAnime hoster"))?;
-        self.resolve_hoster(hoster, language)
+        self.resolve_hoster(&hosters, hoster)
     }
 
     fn hosters(&mut self, item: CatalogItem, episode: VideoEpisode) -> Result<Vec<VideoHoster>> {
@@ -305,18 +332,12 @@ impl VideoSource for ReAnime {
         episode: VideoEpisode,
         hoster: VideoHoster,
     ) -> Result<Vec<VideoStream>> {
-        let expected = self
-            .player_hosters(&item, &episode)?
-            .into_iter()
-            .find(|candidate| candidate.key == hoster.key)
+        let hosters = self.player_hosters(&item, &episode)?;
+        let expected = hosters
+            .iter()
+            .find(|h| h.key == hoster.key)
             .ok_or_else(|| Error::new("ReAnime hoster is no longer available"))?;
-        let language = hoster
-            .key
-            .rsplit(':')
-            .next()
-            .filter(|value| matches!(*value, "sub" | "dub"))
-            .ok_or_else(|| Error::new("invalid ReAnime hoster"))?;
-        self.resolve_hoster(&expected, language)
+        self.resolve_hoster(&hosters, expected)
     }
 
     fn seek_previews(
@@ -484,8 +505,24 @@ impl VideoSource for ReAnime {
         let Some(slug) = slug_from_url(candidate) else {
             return Ok(None);
         };
+        let item = catalog_item(self.anime(&slug)?, true);
+        let url = Url::parse(candidate).map_err(url_error)?;
+        let episode = if let Some((_, number)) = url.query_pairs().find(|(k, _)| k == "ep") {
+            let Some(episode) = self
+                .episode_list(&slug)?
+                .into_iter()
+                .find(|ep| episode_number(ep).is_ok_and(|n| n == number))
+            else {
+                return Ok(None);
+            };
+            Some(episode)
+        } else {
+            None
+        };
         Ok(Some(UrlResolveResult {
-            item: Some(catalog_item(self.anime(&slug)?, true)),
+            item: Some(item),
+            episode_key: episode.as_ref().map(|ep| ep.key.clone()),
+            video_episode: episode,
             ..UrlResolveResult::default()
         }))
     }
@@ -683,6 +720,22 @@ fn video_episode(slug: &str, episode: EpisodeDto) -> VideoEpisode {
         extra,
         ..VideoEpisode::default()
     }
+}
+
+fn candidates<'a>(hosters: &'a [VideoHoster], language: &str) -> Vec<&'a VideoHoster> {
+    let mut choices: Vec<_> = hosters
+        .iter()
+        .filter(|h| h.url.is_some() && h.key.rsplit(':').next() == Some(language))
+        .collect();
+    // Try a different rendition before another mirror of the same file.
+    if choices.len() > 2 {
+        if let Some(index) = choices.iter().position(|h| h.name.starts_with("H-SUB -")) {
+            if index > 1 {
+                choices.swap(1, index);
+            }
+        }
+    }
+    choices
 }
 
 fn hosters_from_servers(
@@ -1148,6 +1201,41 @@ mod tests {
         assert_eq!(entries[0].key, "safe-show-abc123");
         assert_eq!(entries[0].title, "Safe Show");
         assert_eq!(entries[0].rating, Some(8.2));
+    }
+
+    #[test]
+    fn automatic_choices_keep_language_and_skip_synthetic_entries() {
+        let hoster = |name: &str, lang: &str| VideoHoster {
+            key: format!("series:episode:{name}:{lang}"),
+            name: format!("{name} - English"),
+            url: Some(format!("https://flixcloud.cc/e/{name}")),
+            ..VideoHoster::default()
+        };
+        let list = [
+            VideoHoster {
+                key: "auto:sub".into(),
+                ..VideoHoster::default()
+            },
+            hoster("HD-1", "sub"),
+            hoster("HD-1", "dub"),
+            hoster("HD-2", "sub"),
+            hoster("H-SUB", "sub"),
+        ];
+        let keys = |lang: &str| {
+            candidates(&list, lang)
+                .into_iter()
+                .map(|h| h.key.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys("sub"),
+            [
+                "series:episode:HD-1:sub",
+                "series:episode:H-SUB:sub",
+                "series:episode:HD-2:sub"
+            ]
+        );
+        assert_eq!(keys("dub"), ["series:episode:HD-1:dub"]);
     }
 
     #[test]

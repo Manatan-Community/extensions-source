@@ -33,6 +33,59 @@ fn key(value: &str) -> Option<String> {
     ))
 }
 
+// Try the original query first. Some titles are indexed only by romanized names.
+pub fn search_alias(query: &str) -> Option<&'static str> {
+    let normalized: String = query
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, 'ـ' | 'ً'..='ْ'))
+        .collect();
+    match normalized.as_str() {
+        "ونبيس" | "وانبيس" => Some("One Piece"),
+        "ناروتو" => Some("Naruto"),
+        "فريرن" | "فريرين" => Some("Frieren"),
+        "هجومالعمالقة" => Some("Shingeki no Kyojin"),
+        "المحققكونان" => Some("Meitantei Conan"),
+        "قاتلالشياطين" => Some("Kimetsu no Yaiba"),
+        "بليتش" => Some("Bleach"),
+        _ => None,
+    }
+}
+
+pub fn resolve_link(value: &str) -> Option<manatan_sdk::UrlResolveResult> {
+    let mut parsed = Url::parse(value).ok()?;
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let path = key(parsed.as_str())?;
+    if path.contains("//") {
+        return None;
+    }
+    let mut parts = path.trim_matches('/').split('/');
+    let kind = parts.next()?;
+    let slug = parts.next()?;
+    let mut result = manatan_sdk::UrlResolveResult::default();
+    let parent = if kind == "watch" {
+        let number = parts.next()?.parse::<f32>().ok()?;
+        if !number.is_finite() || number < 0.0 {
+            return None;
+        }
+        result.episode_key = Some(path.clone());
+        result.video_episode = Some(VideoEpisode {
+            key: path.clone(),
+            url: Some(url(&path).ok()?),
+            episode_number: Some(number),
+            title: Some(format!("الحلقة {number}")),
+            ..Default::default()
+        });
+        format!("/anime/{slug}/")
+    } else {
+        path.clone()
+    };
+    let mut item = CatalogItem::new(parent.clone(), slug.replace('-', " "));
+    item.url = Some(url(&parent).ok()?);
+    result.item = Some(item);
+    Some(result)
+}
+
 impl WitAnime {
     pub fn current_html(&self, target: &str) -> Result<String> {
         // Laravel's anonymous session is established by the public home page.
@@ -109,7 +162,7 @@ impl WitAnime {
             ));
         }
         let response = self.current_browser(&target, None)?;
-        let value = response.value.unwrap_or(Value::Null);
+        let value = response.value.as_ref().unwrap_or(&Value::Null);
         if value["error"].as_bool() == Some(true) {
             return Err(Error::new(
                 "WIT ANIME could not load its current playback server list",
@@ -121,11 +174,10 @@ impl WitAnime {
                 let Some(label) = server["label"].as_str() else {
                     continue;
                 };
-                if !matches!(
-                    label.to_ascii_lowercase().as_str(),
-                    "videa" | "hgcloud" | "yonaplay" | "mail"
-                ) {
-                    continue; // Other listed services require extractors this source does not implement.
+                // Only offer providers with a working native stream resolver.
+                // A listed iframe alone does not guarantee playable media.
+                if !label.eq_ignore_ascii_case("hgcloud") {
+                    continue;
                 }
                 // The provider resolves fresh, session-bound tokens only after selection.
                 streams.push(VideoStream {
@@ -137,20 +189,10 @@ impl WitAnime {
                 });
             }
         }
-        streams.sort_by_key(|stream| {
-            match stream
-                .extra
-                .get("server")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "hgcloud" => 0,
-                "videa" => 1,
-                "yonaplay" => 2,
-                _ => 3,
-            }
+        streams.sort_by_key(|stream| match stream.quality.as_deref() {
+            Some("FHD" | "1080p") => 0,
+            Some("HD" | "720p") => 1,
+            _ => 2,
         });
         if streams.is_empty() {
             return Err(Error::new(format!(
@@ -161,6 +203,13 @@ impl WitAnime {
                     .unwrap_or_default(),
                 value["players"].as_object().map(|v| v.len()).unwrap_or(0)
             )));
+        }
+        // Resolve the sole native choice in the same watch document. Multiple
+        // choices remain deferred until the user selects a specific quality.
+        if let [only] = streams.as_mut_slice() {
+            if value["started"].as_bool() == Some(true) {
+                return self.resolve_player(&target, only, &response);
+            }
         }
         Ok(streams)
     }
@@ -178,12 +227,21 @@ impl WitAnime {
             const el=document.querySelector('[x-data^="watchPlayer"]');
             if(!el || !window.Alpine) return false;
             const d=Alpine.$data(el);if(!d.sourcesLoaded)return false;
-            const selection={selection};if(!selection||d.sourcesError)return true;
+            if(d.sourcesError)return true;
+            let selection={selection};
+            if(!selection){{
+                const choices=Object.entries(d.players||{{}}).flatMap(([quality,servers])=>
+                    Array.isArray(servers) ? servers.filter(s=>s?.label?.toLowerCase?.()==='hgcloud')
+                        .map(s=>({{quality,server:s.label,version:s.version,lang:s.lang}})) : []);
+                if(choices.length!==1)return true;
+                selection=choices[0];
+            }}
             if(!window.__manatanSelected){{
-                window.__manatanSelected=true;
                 d.selectedQuality=selection.quality;d.selectedVersion=selection.version||'sub';d.selectedLang=selection.lang||'jp';
                 d.selectedServer=d.currentServers.findIndex(s=>s.label===selection.server);
-                if(d.selectedServer<0)return true;d.playerStart();
+                if(d.selectedServer<0)return true;
+                window.__manatanSelected=true;
+                d.playerStart();
             }}
             if(d.sourceError)return true;
             const gate=el.querySelector('[data-player-frame] iframe');
@@ -199,7 +257,7 @@ impl WitAnime {
                 const embeds=[];
                 try {for(const frame of gate?.contentDocument?.querySelectorAll('iframe[src]')||[])embeds.push(frame.src);}catch(_){}
                 if(gate?.src)embeds.push(gate.src);
-                return {players:d?.players||{},error:d?.sourcesError||d?.sourceError||false,embeds};
+                return {started:!!window.__manatanSelected,players:d?.players||{},error:d?.sourcesError||d?.sourceError||false,embeds};
             })()"#.into(), vec![capture("videa.hu"),capture("yonaplay.net"),capture("hgcloud.to"),capture("audinifer.com"),capture(".m3u8"),capture(".mp4")])
     }
     fn current_extract(
@@ -307,6 +365,25 @@ pub fn details(body: &str, item: &CatalogItem) -> Result<CatalogItem> {
         .as_str()
         .ok_or_else(|| Error::new("WIT ANIME title is missing"))?
         .into();
+    result.status = doc
+        .select(&selector(
+            "main span, main dd, main a, main li, main strong, main div",
+        )?)
+        .filter_map(|el| {
+            el.value()
+                .attr("data-status")
+                .or_else(|| el.text().next().filter(|_| el.children().count() == 1))
+        })
+        .find_map(|v| match v.trim() {
+            "مكتمل" | "منتهي" | "انتهى عرضه" | "منتهٍ" | "Completed" => {
+                Some("COMPLETED")
+            }
+            "مستمر" | "يعرض الآن" | "يعرض حاليا" | "يعرض حالياً" | "Ongoing" => {
+                Some("ONGOING")
+            }
+            _ => None,
+        })
+        .map(|v| Value::String(v.into()));
     result.description = data["description"].as_str().map(str::to_string);
     result.cover = data["image"].as_str().and_then(cover);
     result.tags = data["genre"]
@@ -338,6 +415,7 @@ pub fn episodes(body: &str) -> Result<Vec<VideoEpisode>> {
             .next()
             .and_then(|x| x.parse::<f32>().ok());
         rows.push(VideoEpisode {
+            url: Some(url(&k)?),
             key: k,
             title: Some(clean(&a.text().collect::<String>())),
             episode_number: n,
@@ -368,5 +446,58 @@ mod tests {
         assert_eq!(e[0].episode_number, Some(2.));
         assert!(url("https://evil.test/anime/one-piece").is_err());
         assert!(url("https://witanime.site:8443/watch/a/1").is_err());
+    }
+
+    #[test]
+    fn links_preserve_catalog_and_episode_keys() {
+        let link = resolve_link("https://witanime.site/watch/show/2?ref=page#player").unwrap();
+        assert_eq!(link.item.unwrap().key, "/anime/show/");
+        assert_eq!(link.episode_key.as_deref(), Some("/watch/show/2/"));
+        assert_eq!(link.video_episode.unwrap().episode_number, Some(2.0));
+        for kind in ["anime", "movie"] {
+            let path = format!("/{kind}/show/");
+            let link = resolve_link(&format!("{SITE}{path}")).unwrap();
+            assert_eq!(link.item.unwrap().key, path);
+            assert!(link.episode_key.is_none());
+        }
+        for value in [
+            "https://example.org/anime/show",
+            "http://witanime.site/anime/show",
+            "https://witanime.site/watch/show/NaN",
+            "https://witanime.site/watch/show/",
+            "/anime/show/",
+        ] {
+            assert!(resolve_link(value).is_none());
+        }
+    }
+
+    #[test]
+    fn search_aliases_ignore_spacing_and_diacritics() {
+        assert_eq!(search_alias("وَن  بيس"), Some("One Piece"));
+        assert_eq!(search_alias("ناروتو"), Some("Naruto"));
+        assert_eq!(search_alias("ون بيس فيلم"), None);
+        assert_eq!(search_alias("Frieren"), None);
+    }
+
+    #[test]
+    fn details_recognize_airing_state_without_guessing() {
+        let item = CatalogItem::new("/anime/show/", "Show");
+        for (label, expected) in [
+            ("مكتمل", Some("COMPLETED")),
+            ("مستمر", Some("ONGOING")),
+            ("", None),
+        ] {
+            let html = format!(
+                r#"<main><script type="application/ld+json">{{"@type":"TVSeries","name":"Show"}}</script><span>{label}</span></main>"#
+            );
+            assert_eq!(
+                details(&html, &item)
+                    .unwrap()
+                    .status
+                    .as_ref()
+                    .and_then(Value::as_str),
+                expected
+            );
+        }
     }
 }

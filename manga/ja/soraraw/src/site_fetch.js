@@ -4,10 +4,6 @@
       /just a moment|checking your browser/i.test(document.title)) {
     return false;
   }
-  if (window.__manatanSoraResponse) {
-    return !window.__manatanSoraResponse.pending;
-  }
-
   // The browser's DOM is already hydrated. Read the original UTF-8 response
   // through a regular same-origin request in the active browser session.
   async function readText(path, byteLimit) {
@@ -61,9 +57,7 @@
     return matches;
   }
 
-  window.__manatanSoraResponse = { pending: true };
-  MANATAN_SITE_OPERATION
-    .then(data => { window.__manatanSoraResponse = { data }; })
-    .catch(error => { window.__manatanSoraResponse = { error: String(error.message || error) }; });
-  return false;
+  return MANATAN_SITE_OPERATION
+    .then(data => ({ data }))
+    .catch(error => ({ error: String(error.message || error) }));
 })()

@@ -340,7 +340,15 @@ fn parse_tags(document: &Html) -> Result<Vec<String>> {
 }
 
 fn parse_chapters(document: &Html, slug: &str) -> Result<Vec<MangaChapter>> {
-    let selector = select("a[href*='/manga/'][href*='/chapter-']")?;
+    let chapter_links = "a[href*='/manga/'][href*='/chapter-']";
+    let list_selector = select(&format!(".works-chapter-list {chapter_links}"))?;
+    // The details header links to the first and latest chapters before the list.
+    // Keep the list's reading order and use the broad selector for older layouts.
+    let selector = if document.select(&list_selector).next().is_some() {
+        list_selector
+    } else {
+        select(chapter_links)?
+    };
     let mut seen = BTreeSet::new();
     let mut chapters = Vec::new();
     for anchor in document.select(&selector) {
@@ -716,8 +724,15 @@ mod tests {
             Some("https://images.example.org/series/cover.jpg")
         );
         let chapters = parse_chapters(&document, "example-series").unwrap();
-        assert_eq!(chapters.len(), 2);
+        assert_eq!(
+            chapters
+                .iter()
+                .map(|chapter| chapter.key.as_str())
+                .collect::<Vec<_>>(),
+            ["chapter-2.5", "chapter-2", "chapter-1"]
+        );
         assert_eq!(chapters[0].chapter_number, Some(2.5));
+        assert_eq!(chapters[2].title, None);
     }
 
     #[test]
