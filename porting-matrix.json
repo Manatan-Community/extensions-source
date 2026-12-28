@@ -33771,27 +33771,6 @@
     },
     {
       "upstreamRepository": "LNReader/lnreader-plugins",
-      "upstreamPath": "plugins/english/royalroad.ts",
-      "sourceId": "royalroad",
-      "language": "en",
-      "mediaKind": "novel",
-      "framework": "packaged-parser-lnreader",
-      "requiredCapabilities": [
-        "http",
-        "filters",
-        "url-resolution",
-        "chapter-pagination",
-        "commands"
-      ],
-      "status": "inventoried",
-      "tests": [],
-      "packagePath": null,
-      "knownSiteFailure": null,
-      "license": "MIT",
-      "attribution": "Adapted from the MIT-licensed LNReader Royal Road source. Network orchestration and safety classification are compiled Rust; parsing runs only from a SHA-256-pinned JavaScript asset inside the signed package."
-    },
-    {
-      "upstreamRepository": "LNReader/lnreader-plugins",
       "upstreamPath": "plugins/multisrc/madara/sources.json#salmonlatte",
       "sourceId": "salmon-latte",
       "language": "en",
@@ -42283,6 +42262,69 @@
       "knownSiteFailure": "English text volumes only. Illustrations are omitted. Downloads over 64 MiB are unsupported.",
       "license": "Apache-2.0",
       "attribution": "Original implementation. Site icon from bunkobon.moe."
+    },
+    {
+      "upstreamRepository": "Manatan-Community/extensions-source",
+      "upstreamPath": "novel/en/fenrirealm",
+      "sourceId": "fenrirealm",
+      "language": "en",
+      "mediaKind": "novel",
+      "framework": "standalone-rust",
+      "requiredCapabilities": [
+        "http",
+        "url-resolution",
+        "webview"
+      ],
+      "status": "runtime-tested",
+      "tests": [
+        "Popular, latest, search, series details, table of contents and chapter text in the iOS app runtime"
+      ],
+      "packagePath": "packages/novel/en/fenrirealm.manatan2",
+      "knownSiteFailure": null,
+      "license": "Apache-2.0",
+      "attribution": "Original implementation. Site icon from fenrirealm.com."
+    },
+    {
+      "upstreamRepository": "Manatan-Community/extensions-source",
+      "upstreamPath": "novel/en/curspe",
+      "sourceId": "curspe",
+      "language": "en",
+      "mediaKind": "novel",
+      "framework": "standalone-rust",
+      "requiredCapabilities": [
+        "http",
+        "url-resolution",
+        "webview"
+      ],
+      "status": "runtime-tested",
+      "tests": [
+        "Popular, latest, search, series details, table of contents and chapter text in the iOS app runtime"
+      ],
+      "packagePath": "packages/novel/en/curspe.manatan2",
+      "knownSiteFailure": null,
+      "license": "Apache-2.0",
+      "attribution": "Original implementation. Site icon from curspe.com."
+    },
+    {
+      "upstreamRepository": "Manatan-Community/extensions-source",
+      "upstreamPath": "novel/en/royalroad",
+      "sourceId": "royalroad",
+      "language": "en",
+      "mediaKind": "novel",
+      "framework": "standalone-rust",
+      "requiredCapabilities": [
+        "http",
+        "url-resolution",
+        "webview"
+      ],
+      "status": "runtime-tested",
+      "tests": [
+        "Popular, latest, search, series details, table of contents and chapter text in the iOS app runtime"
+      ],
+      "packagePath": "packages/novel/en/royalroad.manatan2",
+      "knownSiteFailure": null,
+      "license": "Apache-2.0",
+      "attribution": "Original implementation. Site icon from www.royalroad.com."
     }
   ]
 }

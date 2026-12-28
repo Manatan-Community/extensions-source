@@ -900,6 +900,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "manatan-novel-en-curspe"
+version = "0.1.0"
+dependencies = [
+ "manatan-common",
+ "manatan-sdk",
+ "novel-pages",
+ "serde_json",
+ "url",
+ "wordpress-novel",
+]
+
+[[package]]
 name = "manatan-novel-en-cyrisia"
 version = "0.1.0"
 dependencies = [
@@ -911,6 +923,18 @@ dependencies = [
  "serde_json",
  "url",
  "zip",
+]
+
+[[package]]
+name = "manatan-novel-en-fenrirealm"
+version = "0.1.0"
+dependencies = [
+ "manatan-common",
+ "manatan-sdk",
+ "novel-pages",
+ "serde_json",
+ "url",
+ "wordpress-novel",
 ]
 
 [[package]]
@@ -1004,6 +1028,18 @@ version = "0.1.0"
 dependencies = [
  "manatan-common",
  "manatan-sdk",
+ "serde_json",
+ "url",
+ "wordpress-novel",
+]
+
+[[package]]
+name = "manatan-novel-en-royalroad"
+version = "0.1.0"
+dependencies = [
+ "manatan-common",
+ "manatan-sdk",
+ "novel-pages",
  "serde_json",
  "url",
  "wordpress-novel",
