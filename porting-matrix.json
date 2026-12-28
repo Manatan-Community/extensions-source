@@ -42245,7 +42245,7 @@
     },
     {
       "upstreamRepository": "Manatan-Community/extensions-source",
-      "upstreamPath": "novel/en/bunkobon",
+      "upstreamPath": "novel/all/bunkobon",
       "sourceId": "bunkobon",
       "language": "en",
       "mediaKind": "novel",
@@ -42258,8 +42258,28 @@
       "tests": [
         "Popular, latest, search, series details, table of contents and chapter text in the iOS app runtime"
       ],
-      "packagePath": "packages/novel/en/bunkobon.manatan2",
-      "knownSiteFailure": "English text volumes only. Illustrations are omitted. Downloads over 64 MiB are unsupported.",
+      "packagePath": "packages/novel/all/bunkobon.manatan2",
+      "knownSiteFailure": "Text volumes only. Illustrations are omitted. Downloads over 64 MiB are unsupported.",
+      "license": "Apache-2.0",
+      "attribution": "Original implementation. Site icon from bunkobon.moe."
+    },
+    {
+      "upstreamRepository": "Manatan-Community/extensions-source",
+      "upstreamPath": "novel/all/bunkobon",
+      "sourceId": "bunkobon-ja",
+      "language": "ja",
+      "mediaKind": "novel",
+      "framework": "standalone-rust",
+      "requiredCapabilities": [
+        "http",
+        "url-resolution"
+      ],
+      "status": "runtime-tested",
+      "tests": [
+        "Popular, latest, search, series details, table of contents and chapter text in the iOS app runtime"
+      ],
+      "packagePath": "packages/novel/all/bunkobon.manatan2",
+      "knownSiteFailure": "Text volumes only. Illustrations are omitted. Downloads over 64 MiB are unsupported.",
       "license": "Apache-2.0",
       "attribution": "Original implementation. Site icon from bunkobon.moe."
     },

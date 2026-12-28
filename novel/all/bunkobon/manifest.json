@@ -2,8 +2,8 @@
   "schemaVersion": 2,
   "id": "bunkobon",
   "name": "Bunkobon",
-  "version": "1.0.0",
-  "versionCode": 1,
+  "version": "1.1.0",
+  "versionCode": 2,
   "apiVersion": 2,
   "wasm": "extension.wasm",
   "contentType": "novel",
@@ -12,7 +12,7 @@
     "publicKey": "88b67d201d387960b96b64b5c4ca39d5edceef6e8a088316449a2d5437a889ac",
     "signature": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
   },
-  "description": "English novels from Bunkobon.",
+  "description": "English and Japanese novels from Bunkobon.",
   "author": "Manatan Community",
   "homepage": "https://bunkobon.moe",
   "repository": "https://github.com/Manatan-Community/extensions-source",
@@ -63,7 +63,37 @@
       ],
       "urlPatterns": [
         {
-          "pattern": "https://bunkobon.moe/series/*",
+          "pattern": "https://bunkobon.moe/series/*/en",
+          "kind": "item"
+        }
+      ]
+    },
+    {
+      "id": "bunkobon-ja",
+      "name": "Bunkobon",
+      "lang": "ja",
+      "contentType": "novel",
+      "baseUrl": "https://bunkobon.moe",
+      "contentRating": "suggestive",
+      "capabilities": {
+        "search": true,
+        "latest": true,
+        "filters": false,
+        "urlResolution": true
+      },
+      "listings": [
+        {
+          "id": "popular",
+          "name": "Popular"
+        },
+        {
+          "id": "latest",
+          "name": "Latest"
+        }
+      ],
+      "urlPatterns": [
+        {
+          "pattern": "https://bunkobon.moe/series/*/jp",
           "kind": "item"
         }
       ]
