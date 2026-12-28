@@ -42263,6 +42263,26 @@
       "knownSiteFailure": null,
       "license": "Apache-2.0",
       "attribution": "Independent implementation using Second Life Translations' public WordPress pages."
+    },
+    {
+      "upstreamRepository": "Manatan-Community/extensions-source",
+      "upstreamPath": "novel/en/bunkobon",
+      "sourceId": "bunkobon",
+      "language": "en",
+      "mediaKind": "novel",
+      "framework": "standalone-rust",
+      "requiredCapabilities": [
+        "http",
+        "url-resolution"
+      ],
+      "status": "runtime-tested",
+      "tests": [
+        "Popular, latest, search, series details, table of contents and chapter text in the iOS app runtime"
+      ],
+      "packagePath": "packages/novel/en/bunkobon.manatan2",
+      "knownSiteFailure": "English text volumes only. Illustrations are omitted. Downloads over 64 MiB are unsupported.",
+      "license": "Apache-2.0",
+      "attribution": "Original implementation. Site icon from bunkobon.moe."
     }
   ]
 }
