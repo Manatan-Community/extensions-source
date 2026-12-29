@@ -2,8 +2,8 @@
   "schemaVersion": 2,
   "id": "fucknovelpia",
   "name": "FuckNovelpia",
-  "version": "1.0.4",
-  "versionCode": 5,
+  "version": "1.0.5",
+  "versionCode": 6,
   "apiVersion": 2,
   "minimumManatanVersion": "0.3.1",
   "wasm": "extension.wasm",
@@ -26,7 +26,8 @@
         "https://*.challenges.cloudflare.com",
         "https://fucknovelpia.com",
         "https://img.kfcok.net",
-        "https://*.kfcok.net"
+        "https://*.kfcok.net",
+        "https://*.r2.cloudflarestorage.com"
       ]
     },
     "cookies": true,

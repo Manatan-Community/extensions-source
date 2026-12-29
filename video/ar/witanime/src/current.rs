@@ -168,6 +168,19 @@ impl WitAnime {
                 "WIT ANIME could not load its current playback server list",
             ));
         }
+        // Prefer the direct media provider. Keep the older HLS provider for
+        // episodes without a direct file, even if it offers a higher resolution.
+        let direct = value["players"]
+            .as_object()
+            .into_iter()
+            .flat_map(|groups| groups.values())
+            .flat_map(|group| group.as_array().into_iter().flatten())
+            .any(|server| {
+                server["label"]
+                    .as_str()
+                    .is_some_and(|label| label.eq_ignore_ascii_case("mp4upload"))
+            });
+        let provider = if direct { "mp4upload" } else { "hgcloud" };
         let mut streams = Vec::new();
         for (quality, servers) in value["players"].as_object().into_iter().flatten() {
             for server in servers.as_array().into_iter().flatten() {
@@ -176,7 +189,7 @@ impl WitAnime {
                 };
                 // Only offer providers with a working native stream resolver.
                 // A listed iframe alone does not guarantee playable media.
-                if !label.eq_ignore_ascii_case("hgcloud") {
+                if !label.eq_ignore_ascii_case(provider) {
                     continue;
                 }
                 // The provider resolves fresh, session-bound tokens only after selection.
@@ -230,8 +243,9 @@ impl WitAnime {
             if(d.sourcesError)return true;
             let selection={selection};
             if(!selection){{
+                const direct=Object.values(d.players||{{}}).some(group=>Array.isArray(group)&&group.some(s=>s?.label?.toLowerCase?.()==="mp4upload"));
                 const choices=Object.entries(d.players||{{}}).flatMap(([quality,servers])=>
-                    Array.isArray(servers) ? servers.filter(s=>s?.label?.toLowerCase?.()==='hgcloud')
+                    Array.isArray(servers) ? servers.filter(s=>s?.label?.toLowerCase?.()===(direct?"mp4upload":"hgcloud"))
                         .map(s=>({{quality,server:s.label,version:s.version,lang:s.lang}})) : []);
                 if(choices.length!==1)return true;
                 selection=choices[0];
@@ -258,7 +272,7 @@ impl WitAnime {
                 try {for(const frame of gate?.contentDocument?.querySelectorAll('iframe[src]')||[])embeds.push(frame.src);}catch(_){}
                 if(gate?.src)embeds.push(gate.src);
                 return {started:!!window.__manatanSelected,players:d?.players||{},error:d?.sourcesError||d?.sourceError||false,embeds};
-            })()"#.into(), vec![capture("videa.hu"),capture("yonaplay.net"),capture("hgcloud.to"),capture("audinifer.com"),capture(".m3u8"),capture(".mp4")])
+            })()"#.into(), vec![capture("mp4upload.com"),capture("videa.hu"),capture("yonaplay.net"),capture("hgcloud.to"),capture("audinifer.com"),capture(".m3u8"),capture(".mp4")])
     }
     fn current_extract(
         &self,

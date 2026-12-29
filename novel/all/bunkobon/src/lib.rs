@@ -13,7 +13,7 @@ manatan_sdk::export_extension!(manatan_sdk::Extension::new()
     .novel("bunkobon-ja", Source::Japanese));
 
 impl Source {
-    // Site routes use jp, while the books in a mixed response use ISO ja.
+    // Site routes use jp, while the reader uses ISO ja.
     fn route(self) -> &'static str {
         match self {
             Self::English => "en",
@@ -33,10 +33,17 @@ impl Source {
         }
         ids[0].parse().map_err(|_| Error::new("Invalid series ID"))
     }
+    fn title(self, v: &Value) -> Result<&str> {
+        let (primary, fallback) = match self {
+            Self::Japanese => ("title_orig", "title"),
+            Self::English => ("title", "title_orig"),
+        };
+        field(v, primary).or_else(|_| field(v, fallback))
+    }
     fn series(self, v: &Value, id: u64) -> Result<CatalogItem> {
         let mut i = item(
             &format!("{BASE}/series/{id}/{}", self.route()),
-            field(v, "title")?,
+            self.title(v)?,
             Some(format!("{BASE}/data/official/covers/{id}.webp")),
         );
         i.language = Some(self.language().into());
@@ -85,7 +92,9 @@ impl Source {
             .ok_or_else(|| Error::new("No books found"))?;
         let mut out = vec![];
         for book in books {
-            if book["lang"] != self.language() || book["locked"] == true || book["hidden"] == true {
+            // The series endpoint already selects the edition. The row language
+            // describes its metadata, even for Japanese books with English titles.
+            if book["locked"] == true || book["hidden"] == true {
                 continue;
             }
             let Some(id) = book["id"].as_u64() else {
@@ -94,8 +103,8 @@ impl Source {
             let num = book["sort_order"].as_f64().map(|x| x as f32);
             let mut entry = chapter(
                 format!("{BASE}/book/{id}/{}", self.route()),
-                field(book, "title")?.into(),
-                num,
+                self.title(book)?.into(),
+                None,
             );
             entry.language = Some(self.language().into());
             entry.volume_number = num;
@@ -164,7 +173,8 @@ fn epub(bytes: &[u8]) -> Result<String> {
         };
         let u = url(base.as_str(), path)?;
         let raw = read(u.path().trim_start_matches('/'))?;
-        let page = html::document(&raw);
+        let normalized = expand_empty_scripts(&raw);
+        let page = html::document(&normalized);
         for node in page.select(&blocks) {
             let line = normalize_space(&html::text(node));
             if line.is_empty() {
@@ -189,6 +199,32 @@ fn epub(bytes: &[u8]) -> Result<String> {
     }
     Ok(result)
 }
+// XHTML permits empty script elements. HTML parsers otherwise consume the
+// rest of the chapter as script data up to the next closing script tag.
+fn expand_empty_scripts(raw: &str) -> std::borrow::Cow<'_, str> {
+    let Some(body) = raw.find("<html") else {
+        return raw.into();
+    };
+    let Ok(doc) = roxmltree::Document::parse(&raw[body..]) else {
+        return raw.into();
+    };
+    let mut out = String::new();
+    let mut start = 0;
+    for node in doc.descendants().filter(|n| n.has_tag_name("script")) {
+        let end = body + node.range().end;
+        if raw[body..][node.range()].ends_with("/>") {
+            out.push_str(&raw[start..end - 2]);
+            out.push_str("></script>");
+            start = end;
+        }
+    }
+    if start == 0 {
+        return raw.into();
+    }
+    out.push_str(&raw[start..]);
+    out.into()
+}
+
 impl NovelSource for Source {
     fn popular(&mut self, n: u32) -> Result<Paged<CatalogItem>> {
         self.list(n, "popular", "")
@@ -268,9 +304,25 @@ mod tests {
             assert!(source
                 .series_id(&format!("{BASE}/series/1/{other}"))
                 .is_err());
-            let books = serde_json::json!({"books":[{"lang":"ja","title":"日本語","id":2},{"lang":"en","title":"English","id":2},{"lang":"ja","title":"Locked","id":3,"locked":true},{"lang":"en","title":"Hidden","id":4,"hidden":true}]});
+            let books = serde_json::json!({"books":[
+                {"lang":"en","title":"English","title_orig":"日本語","id":2,"sort_order":31},
+                {"lang":"ja","title":"Second","id":5,"sort_order":32},
+                {"lang":"ja","title":"Locked","id":3,"locked":true},
+                {"lang":"en","title":"Hidden","id":4,"hidden":true}
+            ]});
             let rows = source.volumes(&books).unwrap();
-            assert_eq!(rows.len(), 1);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1].key, format!("{BASE}/book/2/{route}"));
+            assert_eq!(rows[1].volume_number, Some(31.0));
+            assert_eq!(rows[1].chapter_number, None);
+            assert_eq!(
+                rows[1].title.as_deref(),
+                Some(if route == "jp" {
+                    "日本語"
+                } else {
+                    "English"
+                })
+            );
             let lang = if route == "jp" { "ja" } else { "en" };
             assert_eq!(rows[0].language.as_deref(), Some(lang));
             let series = source
@@ -289,15 +341,8 @@ mod tests {
                 .handle_url(&format!("{BASE}/series/1/{other}"))
                 .unwrap()
                 .is_none());
-            assert_eq!(rows[0].key, format!("{BASE}/book/2/{route}"));
-            assert_eq!(
-                rows[0].title.as_deref().unwrap(),
-                if route == "jp" {
-                    "日本語"
-                } else {
-                    "English"
-                }
-            );
+            assert_eq!(rows[0].key, format!("{BASE}/book/5/{route}"));
+            assert_eq!(rows[0].title.as_deref(), Some("Second"));
         }
     }
     #[test]
@@ -332,5 +377,16 @@ mod tests {
             epub(&z.finish().unwrap().into_inner()).unwrap(),
             "<p>First &amp; foremost</p><p>Second</p>"
         );
+    }
+}
+
+#[cfg(test)]
+mod xhtml_tests {
+    #[test]
+    fn empty_script_does_not_swallow_the_body() {
+        let raw = r#"<!DOCTYPE html><html><head><script src="a.js"/></head><body><p>Reading</p></body></html>"#;
+        let normalized = super::expand_empty_scripts(raw);
+        assert!(normalized.contains("></script>"));
+        assert!(normalized.contains("<p>Reading</p>"));
     }
 }

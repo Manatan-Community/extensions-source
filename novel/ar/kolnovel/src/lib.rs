@@ -163,20 +163,29 @@ impl KolNovelSource {
     }
 
     fn parse_details(document: &Html, page_url: &str) -> Result<CatalogItem> {
-        let title = first_text(document, "h1.entry-title, h1.kol-series-editorial__title")?
-            .ok_or_else(|| Error::new("KolNovel series has no title"))?;
-        let tags = texts(document, ".sertogenre a, .kol-series-editorial__genres a")?;
+        let title = first_text(
+            document,
+            "h1.entry-title, h1.kol-series-editorial__title, h1.kol-series-dossier__title",
+        )?
+        .ok_or_else(|| Error::new("KolNovel series has no title"))?;
+        let tags = texts(
+            document,
+            ".sertogenre a, .kol-series-editorial__genres a, .kol-series-dossier__genres a",
+        )?;
         let mut item = CatalogItem::new(page_url, title);
         item.url = Some(page_url.into());
         item.cover = first_attr(
             document,
-            ".sertothumb img, .kol-series-editorial__cover img",
+            ".sertothumb img, .kol-series-editorial__cover img, .kol-series-dossier__cover img",
             "src",
         )?
         .map(|cover| absolute_url(BASE_URL, &cover))
         .transpose()?
         .map(|cover| image(&cover, page_url));
-        item.description = first_text(document, ".sersys.entry-content, [itemprop=description]")?;
+        item.description = first_text(
+            document,
+            ".sersys.entry-content, [itemprop=description], .kol-series-dossier__prose",
+        )?;
         item.authors = texts(document, ".sertoauth a[href*=\"/writer/\"]")?;
         item.tags = tags;
         item.status =

@@ -1170,18 +1170,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "manatan-video-en-oceanveil"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "manatan-common",
- "manatan-sdk",
- "regex",
- "serde_json",
- "url",
-]
-
-[[package]]
 name = "manga3asq"
 version = "0.1.0"
 dependencies = [
@@ -1526,10 +1514,12 @@ dependencies = [
 name = "rawkuma"
 version = "0.1.0"
 dependencies = [
+ "manatan-common",
  "manatan-sdk",
  "natsuid-manga",
  "serde_json",
  "sha2",
+ "url",
 ]
 
 [[package]]

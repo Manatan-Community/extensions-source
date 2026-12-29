@@ -1132,6 +1132,10 @@ fn is_player_embed(value: &str) -> bool {
             let parts: Vec<_> = path.split('/').filter(|v| !v.is_empty()).collect();
             matches!(parts.as_slice(), ["e", id] if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
         }
+        "mp4upload.com" | "www.mp4upload.com" => path
+            .strip_prefix("/embed-")
+            .and_then(|id| id.strip_suffix(".html"))
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())),
         "videa.hu" | "www.videa.hu" => {
             path == "/player" || path == "/player/" || path.starts_with("/videok/")
         }
@@ -1163,6 +1167,8 @@ fn validate_player_url(value: &str) -> Result<()> {
             host,
             "yonaplay.net"
                 | "www.yonaplay.net"
+                | "mp4upload.com"
+                | "www.mp4upload.com"
                 | "videa.hu"
                 | "www.videa.hu"
                 | "app.videas.fr"
@@ -1369,6 +1375,20 @@ mod tests {
         <a href="javascript:void(0);" onclick="openEpisode('aHR0cHM6Ly93aXRhbmltZS55b3UvZXBpc29kZS9vbmUtcGllY2UtJUQ4JUE3JUQ5JTg0JUQ4JUFEJUQ5JTg0JUQ5JTgyJUQ4JUE5LTExNzAv')">الحلقة 1170</a>
       </h3></div></div>
     "#;
+
+    #[test]
+    fn direct_player_requires_an_https_embed() {
+        assert!(is_player_embed(
+            "https://www.mp4upload.com/embed-example123.html"
+        ));
+        assert!(!is_player_embed("https://www.mp4upload.com/main.js"));
+        assert!(!is_player_embed(
+            "https://mp4upload.com/embed-example/other.html"
+        ));
+        assert!(!is_player_embed(
+            "https://mp4upload.com.example.org/embed-example123.html"
+        ));
+    }
 
     #[test]
     fn selected_embed_ignores_captured_player_assets() {

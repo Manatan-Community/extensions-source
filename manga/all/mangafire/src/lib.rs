@@ -25,7 +25,7 @@ const BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/138 Safari/537.36";
 const REQUEST_LIMIT_MS: u32 = 500;
 const PAGE_SIZE: u32 = 50;
-const CHAPTER_PAGE_SIZE: u32 = 200;
+
 const CONTENT_RATINGS_PREFERENCE_KEY: &str = "content_ratings";
 const SHOW_AS_VOLUMES_PREFERENCE_KEY: &str = "show_as_volumes";
 const MERGE_CHAPTERS_PREFERENCE_KEY: &str = "merge_chapters";
@@ -203,26 +203,117 @@ impl MangaFireSource {
         }
     }
 
+    fn rendered<T: DeserializeOwned>(&self, url: String, ready: &str, script: &str) -> Result<T> {
+        let timeout = if url.contains("/chapter/") {
+            15_000
+        } else {
+            75_000
+        };
+        let response: browser::WebViewExtractResponse =
+            browser::extract(&browser::WebViewExtractRequest {
+                url,
+                cookie_url: Some(BASE_URL.into()),
+                cookies: true,
+                session: Some(WebViewSession {
+                    id: "mangafire-reader".into(),
+                    ..Default::default()
+                }),
+                wait_until: Some(WebViewWaitUntil::DomReady),
+                wait_for_script: Some(ready.into()),
+                script: script.into(),
+                timeout_ms: Some(timeout),
+                headless: Some(true),
+                method: Default::default(),
+                body: None,
+                headers: vec![],
+                user_agent: None,
+                wait_for_selector: None,
+                wait_for_event: None,
+                preload_scripts: vec![],
+                capture_requests: vec![],
+                capture_events: vec![],
+            })?;
+        if Url::parse(&response.final_url)
+            .map_err(url_error)?
+            .origin()
+            .ascii_serialization()
+            != BASE_URL
+        {
+            return Err(Error::new("Unexpected reader redirect"));
+        }
+        serde_json::from_value(response.value.unwrap_or_default()).map_err(json_error)
+    }
+    fn browse(&self, query: String) -> Result<Paged<CatalogItem>> {
+        let url = browse_url(&query)?;
+        let payload:ApiResponse<MangaDto>=self.rendered(url,"!!document.querySelector('a.manga-row') || /\\b0 titles\\b|No titles found/i.test(document.body.innerText)",r#"
+            (() => {
+              const items = [...document.querySelectorAll('a.manga-row[href^="/title/"]')].map(
+                (a) => {
+                  const [hid, ...slug] = a.pathname.split('/')[2].split('-');
+                  return {
+                    hid,
+                    slug: slug.join('-'),
+                    title: a.querySelector('.manga-row__title').textContent.trim(),
+                    poster: { small: a.querySelector('img')?.src },
+                  };
+                },
+              );
+              const current = Number(new URL(location.href).searchParams.get('page') || 1);
+              return {
+                items,
+                meta: {
+                  hasNext: [...document.querySelectorAll('button.pagination__page')].some(
+                    (b) => Number(b.textContent) > current,
+                  ),
+                },
+              };
+            })()
+        "#)?;
+        Ok(self.filtered_catalog_page(payload))
+    }
     fn ensure_safe_title(&self, item_key_or_url: &str) -> Result<MangaDetailsDto> {
         let hid = title_hid(item_key_or_url)?;
-        let payload: MangaDetailsResponse =
-            self.get_json(&format!("{BASE_URL}/api/titles/{hid}"))?;
-        payload.data.ensure_play_allowed()?;
-        Ok(payload.data)
+        let path = title_path(item_key_or_url)?;
+        let mut details: MangaDetailsDto = self.rendered(
+            absolute_url(BASE_URL, &path)?,
+            "!!document.querySelector('.hero__title')",
+            r#"
+            (() => {
+              const badges = document.querySelector('.hero__badges').innerText.trim().split(/\s+/);
+              const tags = [...document.querySelectorAll('a[href^="/browse?"]')]
+                .filter((a) => /genre|theme/.test(a.search))
+                .map((a) => ({ title: a.innerText.trim() }));
+              return {
+                hid: location.pathname.split('/')[2].split('-')[0],
+                title: document.querySelector('.hero__title').innerText.trim(),
+                poster: { large: document.querySelector('.hero__img')?.src },
+                contentRating: badges.find((x) => /^(safe|suggestive)$/i.test(x)),
+                type: badges[0],
+                status: badges.at(-2)?.toLowerCase(),
+                genres: tags,
+                synopsisHtml: document.querySelector('meta[name=description]')?.content,
+              };
+            })()
+        "#,
+        )?;
+        if details.hid != hid {
+            return Err(Error::new("Unexpected title redirect"));
+        }
+        details.slug = path.split_once('-').map(|(_, slug)| slug.to_owned());
+        details.ensure_play_allowed()?;
+        Ok(details)
     }
 }
 
 impl MangaSource for MangaFireSource {
     fn popular(&mut self, page: u32) -> Result<Paged<CatalogItem>> {
         let url = listing_url("views_30d", "desc", page)?;
-        let payload: ApiResponse<MangaDto> = self.get_json(&url)?;
-        Ok(self.filtered_catalog_page(payload))
+        self.browse(url)
     }
 
     fn latest(&mut self, page: u32) -> Result<Paged<CatalogItem>> {
         let url = listing_url("chapter_updated_at", "desc", page)?;
-        let payload: ApiResponse<MangaDto> = self.get_json(&url)?;
-        Ok(self.filtered_catalog_page(payload))
+        self.browse(url)
     }
 
     fn search(&mut self, query: &str, page: u32, filters: &Value) -> Result<Paged<CatalogItem>> {
@@ -241,8 +332,7 @@ impl MangaSource for MangaFireSource {
         };
 
         let url = search_url(query, page, filters, author_id.as_deref())?;
-        let payload: ApiResponse<MangaDto> = self.get_json(&url)?;
-        Ok(self.filtered_catalog_page(payload))
+        self.browse(url)
     }
 
     fn details(&mut self, item: CatalogItem) -> Result<CatalogItem> {
@@ -276,27 +366,59 @@ impl MangaSource for MangaFireSource {
             }
         }
 
-        let mut page = 1;
+        let wait = r#"
+            (() => {
+              const rows = [...document.querySelectorAll('a.chapter__num')];
+              if (!rows.length) return false;
+              const state = (window.manatanList ??= { items: [], last: null });
+              if (state.last === rows[0].pathname) return false;
+              state.last = rows[0].pathname;
+              for (const row of rows)
+                state.items.push([
+                  row.pathname,
+                  row.innerText.trim(),
+                  row.querySelector('img.flag')?.src?.split('/').pop() || '',
+                ]);
+              const next = document.querySelector('.chapters button[aria-label="Next page"]');
+              if (!next || next.disabled || next.getAttribute('aria-disabled') === 'true')
+                return true;
+              next.click();
+              return false;
+            })()
+        "#;
+        let rows: Vec<(String, String, String)> = self.rendered(
+            absolute_url(BASE_URL, &manga_path)?,
+            wait,
+            "window.manatanList.items",
+        )?;
         let mut chapters = Vec::new();
-
-        loop {
-            let url = chapters_url(&manga_path, language.api_code, page)?;
-            let payload: ApiResponse<ChapterDto> = self.get_json(&url)?;
-            let last_page = payload
-                .meta
-                .as_ref()
-                .map(|meta| meta.last_page)
-                .unwrap_or(1)
-                .max(1);
-            for chapter in payload.items {
-                chapters.push(chapter.into_manga_chapter(&manga_path, language)?);
+        for (key, title, flag) in rows {
+            let lang = match flag.as_str() {
+                "gb.png" => "en",
+                "jp.png" => "ja",
+                "fr.png" => "fr",
+                "es.png" => "es",
+                "mx.png" => "es-la",
+                "br.png" => "pt-br",
+                "pt.png" => "pt",
+                _ => continue,
+            };
+            if lang != language.api_code {
+                continue;
             }
-            if page >= last_page {
-                break;
+            if !key.starts_with(&format!("{manga_path}/chapter/")) {
+                return Err(Error::new("Unexpected chapter path"));
             }
-            page += 1;
+            let number = chapter_number_from_name(&title);
+            chapters.push(MangaChapter {
+                url: Some(absolute_url(BASE_URL, &key)?),
+                key,
+                title: Some(title),
+                chapter_number: number,
+                language: Some(language.source_code.to_owned()),
+                ..Default::default()
+            });
         }
-
         if preference_bool(MERGE_CHAPTERS_PREFERENCE_KEY, false) {
             Ok(merge_duplicate_chapters(
                 chapters,
@@ -310,6 +432,49 @@ impl MangaSource for MangaFireSource {
     fn pages(&mut self, item: CatalogItem, chapter: MangaChapter) -> Result<Vec<MangaPage>> {
         self.ensure_safe_title(item.url.as_deref().unwrap_or(&item.key))?;
         let path = parse_path(chapter.url.as_deref().unwrap_or(&chapter.key))?;
+        if path.contains("/chapter/") {
+            let title = title_path(item.url.as_deref().unwrap_or(&item.key))?;
+            if !path.starts_with(&format!("{title}/chapter/")) {
+                return Err(Error::new("Unexpected chapter path"));
+            }
+            let (count, loaded): (usize, Vec<(usize, String)>) = self.rendered(
+                absolute_url(BASE_URL, &path)?,
+                "!!document.querySelector('.reader-page img[src],.reader-page--error')",
+                r#"
+            (() => {
+              const rows = [...document.querySelectorAll('.reader-page[data-index]')];
+              return [
+                rows.length,
+                rows.flatMap((row) => {
+                  const img = row.querySelector('img[src]');
+                  return img ? [[Number(row.dataset.index), img.src]] : [];
+                }),
+              ];
+            })()
+        "#,
+            )?;
+            if count == 0 || count > 5000 {
+                return Err(Error::new("No readable pages"));
+            }
+            let loaded: BTreeMap<_, _> = loaded.into_iter().collect();
+            return (0..count)
+                .map(|i| {
+                    if let Some(url) = loaded.get(&i) {
+                        return PageDto { url: url.clone() }.into_manga_page(i);
+                    }
+                    Ok(MangaPage {
+                        content: PageContent::Lazy {
+                            key: i.to_string(),
+                            url: None,
+                            page_url: Some(absolute_url(BASE_URL, &path)?),
+                            context: None,
+                        },
+                        description: Some(format!("Page {}", i + 1)),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+        }
         let (kind, id) = if path.contains("/volume/") {
             ("volumes", terminal_numeric_id(&path, "volume")?)
         } else {
@@ -325,6 +490,69 @@ impl MangaSource for MangaFireSource {
             .collect()
     }
 
+    fn resolve_page_image(
+        &mut self,
+        item: &CatalogItem,
+        chapter: &MangaChapter,
+        page: &MangaPage,
+    ) -> Result<Option<manatan_sdk::MangaPageImage>> {
+        Ok(self
+            .resolve_page_request(item, chapter, page)?
+            .map(|request| manatan_sdk::MangaPageImage {
+                url: request.url,
+                headers: request.headers,
+            }))
+    }
+    fn resolve_page_request(
+        &mut self,
+        item: &CatalogItem,
+        chapter: &MangaChapter,
+        page: &MangaPage,
+    ) -> Result<Option<manatan_sdk::ImageRequest>> {
+        let PageContent::Lazy { key, .. } = &page.content else {
+            return Ok(None);
+        };
+        let index = key
+            .parse::<usize>()
+            .map_err(|_| Error::new("Invalid page index"))?;
+        let path = parse_path(chapter.url.as_deref().unwrap_or(&chapter.key))?;
+        let title = title_path(item.url.as_deref().unwrap_or(&item.key))?;
+        if !path.starts_with(&format!("{title}/chapter/")) {
+            return Err(Error::new("Unexpected chapter path"));
+        }
+        let ready = r#"
+            (() => {
+              const row = document.querySelector('.reader-page[data-index="INDEX"]');
+              if (!row) return false;
+              if (row.querySelector('img[src]')) return true;
+              if (!window.moved || performance.now() - window.moved > 1000) {
+                window.moved = performance.now();
+                row.scrollIntoView({ block: 'center' });
+                const slide = row.closest('.swiper-slide');
+                if (slide)
+                  row
+                    .closest('.swiper')
+                    ?.swiper?.slideTo([...slide.parentElement.children].indexOf(slide), 0);
+              }
+              if (row.classList.contains('reader-page--error')) {
+                if (window.retried) return performance.now() - window.retried > 1500;
+                window.retried = performance.now();
+                row.querySelector('.reader-page__error')?.click();
+              }
+              return false;
+            })()
+        "#
+        .replace("INDEX", &index.to_string());
+        let script = r#"document.querySelector('.reader-page[data-index="INDEX"] img')?.src || ''"#
+            .replace("INDEX", &index.to_string());
+        let url: String = self.rendered(absolute_url(BASE_URL, &path)?, &ready, &script)?;
+        if !url.starts_with("https://") {
+            return Err(Error::new("The reader could not load this page"));
+        }
+        let mut image = manatan_sdk::ImageRequest::get(url);
+        image.headers.insert("Referer".into(), REFERER.into());
+        Ok(Some(image))
+    }
     fn filters(&mut self) -> Result<Vec<FilterDefinition>> {
         Ok(filters())
     }
@@ -491,8 +719,6 @@ struct ApiResponse<T> {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ApiMeta {
-    #[serde(default = "one")]
-    last_page: u32,
     #[serde(default)]
     has_next: bool,
 }
@@ -527,6 +753,7 @@ impl MangaDto {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MangaDetailsResponse {
@@ -683,6 +910,7 @@ impl VolumeDto {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ChapterDto {
@@ -697,6 +925,7 @@ struct ChapterDto {
     release_type: Option<String>,
 }
 
+#[cfg(test)]
 impl ChapterDto {
     fn into_manga_chapter(
         self,
@@ -1003,6 +1232,27 @@ fn preferences() -> Vec<PreferenceDefinition> {
     ]
 }
 
+fn browse_url(query: &str) -> Result<String> {
+    let src = Url::parse(query).map_err(url_error)?;
+    let mut url = Url::parse(&format!("{BASE_URL}/browse")).map_err(url_error)?;
+    for (key, value) in src.query_pairs() {
+        let key = key.as_ref();
+        if let Some(sort) = key.strip_prefix("order[").and_then(|v| v.strip_suffix(']')) {
+            url.query_pairs_mut()
+                .append_pair("sort", &format!("{sort}:{value}"));
+        } else if key != "limit" {
+            url.query_pairs_mut().append_pair(
+                if key == "content_rating[]" {
+                    "content_ratings[]"
+                } else {
+                    key
+                },
+                &value,
+            );
+        }
+    }
+    Ok(url.into())
+}
 fn listing_url(order_field: &str, direction: &str, page: u32) -> Result<String> {
     let mut url = Url::parse(&format!("{BASE_URL}/api/titles")).map_err(url_error)?;
     url.query_pairs_mut()
@@ -1177,19 +1427,6 @@ fn vrf_encrypt_stage(data: &[u8], table: &[u8], key: &[u8], iv: usize) -> Vec<u8
 fn tag_lookup_url(query: &str) -> Result<String> {
     let mut url = Url::parse(&format!("{BASE_URL}/api/tags")).map_err(url_error)?;
     url.query_pairs_mut().append_pair("keyword", query.trim());
-    Ok(url.to_string())
-}
-
-fn chapters_url(manga_path: &str, language: &str, page: u32) -> Result<String> {
-    let hid = title_hid(manga_path)?;
-    let mut url =
-        Url::parse(&format!("{BASE_URL}/api/titles/{hid}/chapters")).map_err(url_error)?;
-    url.query_pairs_mut()
-        .append_pair("language", language)
-        .append_pair("sort", "number")
-        .append_pair("order", "desc")
-        .append_pair("page", &page.max(1).to_string())
-        .append_pair("limit", &CHAPTER_PAGE_SIZE.to_string());
     Ok(url.to_string())
 }
 
@@ -1603,10 +1840,6 @@ fn terminal_numeric_id(path: &str, kind: &str) -> Result<u64> {
         .ok_or_else(|| Error::new(format!("MangaFire {kind} URL has no numeric id")))
 }
 
-fn one() -> u32 {
-    1
-}
-
 fn json_error(error: serde_json::Error) -> Error {
     Error::new(format!("MangaFire JSON parse error: {error}"))
 }
@@ -1649,6 +1882,7 @@ mod tests {
                 "https://challenges.cloudflare.com",
                 "https://*.challenges.cloudflare.com",
                 "https://docs.opencv.org",
+                "https://s.mfcdn.nl",
                 "https://static.mfcdn.nl",
                 "https://k99.mfcdn1.xyz",
                 "https://k99.mfcdn2.xyz",
@@ -1941,6 +2175,22 @@ mod tests {
     fn selects_author_tag_before_artist() {
         let tags: TagResponse = serde_json::from_str(TAGS_FIXTURE).expect("tags fixture parses");
         assert_eq!(select_author_tag(&tags).as_deref(), Some("150932"));
+    }
+
+    #[test]
+    fn browser_query_preserves_search_order_pagination_and_ratings() {
+        let url = browse_url(&listing_url("views_30d", "desc", 2).unwrap()).unwrap();
+        let parsed = Url::parse(&url).unwrap();
+        assert_eq!(parsed.path(), "/browse");
+        assert!(parsed.query_pairs().any(|(k, v)| k == "page" && v == "2"));
+        assert!(parsed
+            .query_pairs()
+            .any(|(k, v)| k == "sort" && v == "views_30d:desc"));
+        assert!(parsed
+            .query_pairs()
+            .any(|(k, v)| k == "content_ratings[]" && v == "safe"));
+        let query = browse_url("https://mangafire.to/api/titles?keyword=A%26B&limit=50").unwrap();
+        assert_eq!(query, "https://mangafire.to/browse?keyword=A%26B");
     }
 
     #[test]

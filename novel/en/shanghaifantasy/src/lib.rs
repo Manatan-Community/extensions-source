@@ -97,7 +97,7 @@ impl Shanghai {
         Self::catalog(&data, page.max(1) < pages)
     }
     fn detail(doc: &Html, url: &str) -> Result<CatalogItem> {
-        let title = first_text(doc, "p.font-secondary.font-bold")?
+        let title = first_text(doc, "h1.sf-title, p.font-secondary.font-bold")?
             .ok_or_else(|| Error::new("Shanghai Fantasy novel title is missing"))?;
         let mut item = CatalogItem::new(url, title);
         item.url = Some(url.into());
@@ -114,7 +114,7 @@ impl Shanghai {
                     .map(str::to_owned)
             })
             .collect();
-        item.description = first_text(doc, "[x-show*=Synopsis]")?;
+        item.description = first_text(doc, ".sf-synopsis, [x-show*=Synopsis]")?;
         item.cover = doc
             .select(&selector("img[src*='/wp-content/uploads/']")?)
             .next()
@@ -123,7 +123,7 @@ impl Shanghai {
             .transpose()?
             .map(|s| image(s, url));
         item.tags = doc
-            .select(&selector("a[href*='genre=']")?)
+            .select(&selector("a.sf-genre-chip, a[href*='genre=']")?)
             .map(html::text)
             .map(|s| normalize_space(&s))
             .filter(|s| !s.is_empty())

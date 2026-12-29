@@ -221,7 +221,7 @@ impl ReAnime {
                 }
             }
         }
-        if let Some(url) = choices.first().and_then(|h| h.url.as_deref()) {
+        for url in choices.iter().filter_map(|h| h.url.as_deref()) {
             if let Ok(streams) = self.capture_stream(url, language) {
                 return Ok(streams);
             }
@@ -569,7 +569,7 @@ struct AnimeSummary {
     #[serde(default)]
     format: String,
     #[serde(default)]
-    genres: Vec<String>,
+    genres: Option<Vec<String>>,
     #[serde(default)]
     season_year: u32,
     #[serde(default)]
@@ -665,7 +665,7 @@ fn safe_catalog(items: Vec<AnimeSummary>, initialized: bool) -> Vec<CatalogItem>
 
 fn catalog_item(item: AnimeSummary, initialized: bool) -> CatalogItem {
     let title = preferred_title(&item.title);
-    let mut tags = item.genres;
+    let mut tags = item.genres.unwrap_or_default();
     if !item.format.trim().is_empty() {
         tags.push(item.format.clone());
     }
@@ -949,6 +949,8 @@ fn adult_only(item: &AnimeSummary) -> bool {
     item.is_adult
         || item
             .genres
+            .as_deref()
+            .unwrap_or_default()
             .iter()
             .any(|genre| genre.eq_ignore_ascii_case("hentai"))
         || item

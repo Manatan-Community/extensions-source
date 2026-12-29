@@ -1,3 +1,6 @@
+use manatan_sdk::browser::{
+    self, WebViewExtractRequest, WebViewExtractResponse, WebViewSession, WebViewWaitUntil,
+};
 use manatan_sdk::{client::Client, Error, PlayerArg, Result, VideoStream};
 use serde_json::Value;
 use url::Url;
@@ -15,7 +18,13 @@ pub(super) fn resolve(player_url: &str, language: &str, name: &str) -> Result<Vi
         .send()?
         .error_for_status()?;
     let payload = response.json()?;
-    let media = parse_metadata(&payload)?;
+    let mut media = parse_metadata(&payload)?;
+    if media.url.query().is_none() {
+        let mut page = metadata_url;
+        let path = page.path().trim_end_matches("/__data.json").to_owned();
+        page.set_path(&path);
+        media.url = download_link(&page, &media.url)?;
+    }
     let ready = Client::browser()
         .get(media.url.as_str())
         .header("Range", "bytes=0-63")
@@ -54,6 +63,92 @@ pub(super) fn resolve(player_url: &str, language: &str, name: &str) -> Result<Vi
         extra: [("previewVtt".into(), Value::String(media.preview.into()))].into(),
         ..VideoStream::default()
     })
+}
+
+// Let the provider run its own verification and generate its normal download.
+// Hand the resulting link to the native player instead of saving a second copy.
+fn download_link(page: &Url, expected: &Url) -> Result<Url> {
+    let response: WebViewExtractResponse = browser::extract(&WebViewExtractRequest {
+        url: page.to_string(),
+        cookie_url: Some("https://flixcloud.cc".into()),
+        session: Some(WebViewSession {
+            id: "reanime-download".into(),
+            ..Default::default()
+        }),
+        wait_until: Some(WebViewWaitUntil::DomReady),
+        wait_for_script: Some(
+            r#"(() => {
+            if (location.origin !== 'https://flixcloud.cc') return true;
+            if (window.manatanFile) return true;
+            const button = label => [...document.querySelectorAll('button')]
+                .find(b => b.textContent.trim() === label && !b.disabled);
+            if (!window.manatanRequested) {
+                const request = button('Get Download Link');
+                if (!request) return false;
+                window.manatanRequested = true;
+                request.click();
+            }
+            const save = button('Download File');
+            if (save && !window.manatanSaving) {
+                window.manatanSaving = true;
+                document.addEventListener('click', event => {
+                    const link = event.target.closest('a[href]');
+                    if (link && link.pathname.startsWith('/download/')) {
+                        event.preventDefault();
+                        window.manatanFile = link.href;
+                    }
+                }, true);
+                save.click();
+            }
+            return !!window.manatanFile;
+        })()"#
+                .into(),
+        ),
+        script: "window.manatanFile || ''".into(),
+        timeout_ms: Some(30_000),
+        headless: Some(true),
+        cookies: true,
+        headers: vec![("Referer".into(), "https://reanime.cz/".into())],
+        method: Default::default(),
+        body: None,
+        user_agent: None,
+        wait_for_selector: None,
+        wait_for_event: None,
+        preload_scripts: vec![],
+        capture_requests: vec![],
+        capture_events: vec![],
+    })?;
+    if Url::parse(&response.final_url)
+        .map_err(super::url_error)?
+        .origin()
+        != page.origin()
+    {
+        return Err(Error::new("Unexpected download page redirect"));
+    }
+    checked_link(
+        expected,
+        response
+            .value
+            .as_ref()
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    )
+}
+
+fn checked_link(expected: &Url, raw: &str) -> Result<Url> {
+    let url = Url::parse(raw).map_err(|_| Error::new("No download link was returned"))?;
+    if url.origin() != expected.origin()
+        || url.path() != expected.path()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || !url
+            .query_pairs()
+            .any(|(k, v)| k == "token" && !v.is_empty())
+    {
+        return Err(Error::new("Unexpected download link"));
+    }
+    Ok(url)
 }
 
 fn metadata_url(player_url: &str) -> Result<Url> {
@@ -102,6 +197,9 @@ fn parse_metadata(payload: &Value) -> Result<Media<'_>> {
     let root = table.first().ok_or_else(invalid)?;
     let video = field(&root["video"]).ok_or_else(invalid)?;
     let download = field(&root["download"]).ok_or_else(invalid)?;
+    if field(&download["disabled"]).and_then(Value::as_bool) == Some(true) {
+        return Err(Error::new("The provider disabled downloads for this file"));
+    }
     let file = field(&video["fileId"])
         .and_then(Value::as_str)
         .filter(|id| {
@@ -117,8 +215,14 @@ fn parse_metadata(payload: &Value) -> Result<Media<'_>> {
         .ok_or_else(invalid)?;
     let token = field(&download["token"])
         .and_then(Value::as_str)
-        .filter(|token| !token.is_empty())
-        .ok_or_else(invalid)?;
+        .filter(|token| !token.is_empty());
+    if token.is_none()
+        && field(&download["tokenPath"])
+            .and_then(Value::as_str)
+            .is_none()
+    {
+        return Err(invalid());
+    }
     let base = field(&download["base"])
         .and_then(Value::as_str)
         .ok_or_else(invalid)?;
@@ -158,7 +262,9 @@ fn parse_metadata(payload: &Value) -> Result<Media<'_>> {
         .join(&format!("thumbnails_vtt/{file}"))
         .map_err(|_| invalid())?;
     url.set_path(&format!("/download/{file}"));
-    url.query_pairs_mut().append_pair("token", token);
+    if let Some(token) = token {
+        url.query_pairs_mut().append_pair("token", token);
+    }
 
     Ok(Media {
         url,
@@ -199,6 +305,35 @@ mod tests {
         let mut untrusted = payload;
         untrusted["nodes"][1]["data"][7] = json!("https://fetch8.flixcloud.cc.example.org");
         assert!(parse_metadata(&untrusted).is_err());
+    }
+
+    #[test]
+    fn browser_link_must_match_the_selected_origin_and_file() {
+        let mut payload = json!({"nodes":[{"data":[
+            {"video":1,"download":2},
+            {"fileId":3,"filename":4},
+            {"base":5,"tokenPath":6,"disabled":7},
+            "19eff0b7-3592-4b90-8f4f-34f2e1fa6e2a","Episode.mkv",
+            "https://fetch8.flixcloud.cc","/file/verification",false
+        ]}]});
+        let expected = parse_metadata(&payload).unwrap().url;
+        assert!(expected.query().is_none());
+        let valid = format!("{expected}?token=example");
+        assert!(checked_link(&expected, &valid).is_ok());
+        let mut with_user = Url::parse(&valid).unwrap();
+        with_user.set_username("fixture").unwrap();
+        for bad in [
+            valid.replace("fetch8.", "other."),
+            valid.replace("19eff0b7", "29eff0b7"),
+            with_user.into(),
+            valid.replace("https://", "http://"),
+            valid.replace("token=example", "token="),
+            expected.to_string(),
+        ] {
+            assert!(checked_link(&expected, &bad).is_err());
+        }
+        payload["nodes"][0]["data"][7] = json!(true);
+        assert!(parse_metadata(&payload).is_err());
     }
 
     #[test]

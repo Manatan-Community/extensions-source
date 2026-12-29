@@ -2,8 +2,8 @@
   "schemaVersion": 2,
   "id": "rawkuma",
   "name": "Rawkuma",
-  "version": "1.0.8",
-  "versionCode": 9,
+  "version": "1.0.9",
+  "versionCode": 10,
   "apiVersion": 2,
   "wasm": "extension.wasm",
   "contentType": "manga",
@@ -67,6 +67,7 @@
         }
       ],
       "urlPatterns": [
+        { "pattern": "https://rawkuma.net/series/*", "kind": "item-or-chapter" },
         {
           "pattern": "https://rawkuma.net/manga/*",
           "kind": "item-or-chapter"

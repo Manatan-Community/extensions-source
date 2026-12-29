@@ -105,34 +105,6 @@
       "attribution": "Original implementation by Manatan Community using public website behavior."
     },
     {
-      "upstreamRepository": "Manatan-Community/extensions-source",
-      "upstreamPath": "video/en/oceanveil",
-      "sourceId": "oceanveil",
-      "language": "en",
-      "mediaKind": "video",
-      "framework": "json-api-browser-player",
-      "requiredCapabilities": [
-        "http",
-        "cookies",
-        "webview",
-        "authentication",
-        "url-resolution"
-      ],
-      "status": "runtime-tested",
-      "tests": [
-        "6 metadata, ordering, preview rejection, media-cookie and browser same-origin contract regression tests",
-        "cargo clippy --all-targets -- -D warnings",
-        "signed component and bundled icon validation",
-        "production Wasmtime runner: official login action",
-        "Wasmtime with public HTTP test bridge: catalog pages 1/2, latest, search, details, cover, eight-episode ordering and explicit DRM playback guard",
-        "Full authenticated playback and native browser integration NOT live-verified; DRM playback unsupported"
-      ],
-      "packagePath": "packages/video/en/oceanveil.manatan2",
-      "knownSiteFailure": "Authenticated full playback needs an OceanVeil account; DRM titles require the official player.",
-      "license": "Apache-2.0",
-      "attribution": "Original implementation by Manatan Community using public website behavior."
-    },
-    {
       "upstreamRepository": "yuzono/cursed-manga-extensions",
       "upstreamPath": "src/all/hitomi",
       "sourceId": "hitomi",

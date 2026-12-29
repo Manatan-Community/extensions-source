@@ -71,7 +71,8 @@ struct RenderedEpubChapter {
 
 impl<C: Config> Source<C> {
     fn response_bytes(&self, url: &str) -> Result<Vec<u8>> {
-        self.client
+        let response = self
+            .client
             .get(url)
             .header("Referer", C::BASE_URL)
             .cookies_for(C::BASE_URL)
@@ -79,8 +80,18 @@ impl<C: Config> Source<C> {
             .send_with_challenge(
                 &BrowserChallengePolicy::cloudflare(C::BASE_URL).profile("fucknovelpia"),
             )?
-            .error_for_status()
-            .map(|response| response.into_bytes())
+            .error_for_status()?;
+        if response
+            .header("content-type")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"))
+            || response.final_url().contains("/auth/login/")
+            || response.final_url().contains("/if/flow/")
+        {
+            return Err(Error::new(
+                "Sign in to the RAW site in WebView, then retry the book download.",
+            ));
+        }
+        Ok(response.into_bytes())
     }
 
     fn response_text(&self, url: &str) -> Result<(String, String)> {
@@ -149,13 +160,20 @@ impl<C: Config> Source<C> {
     }
 
     fn raw_download_url(document: &Html) -> Result<Option<String>> {
-        first_attr(document, "a.novel-download-link", "href")?
-            .map(|href| absolute_url(C::BASE_URL, &href))
-            .transpose()
+        first_attr(
+            document,
+            "a.novel-download-link, a[href^='/download.php?']",
+            "href",
+        )?
+        .map(|href| absolute_url(C::BASE_URL, &href))
+        .transpose()
     }
 
     fn download_epub(&self, book_url: &str, download_url: &str) -> Result<CachedEpub> {
         let archive = self.response_bytes(download_url)?;
+        if archive.starts_with(b"<") || archive.starts_with(b"\xef\xbb\xbf<") {
+            return Err(Error::new("The download returned a web page instead of a ZIP. Open the book on the site to check download availability."));
+        }
         let epub = decrypt_epub_archive(&archive, RAW_ARCHIVE_PASSWORD)?;
         let chapters = parse_epub_chapters(&epub)?;
         require(
@@ -311,6 +329,34 @@ impl<C: Config> Source<C> {
     }
 
     fn browse(&self, page: u32, query: &str, filters: &Value) -> Result<Paged<CatalogItem>> {
+        if C::RAW_DOWNLOADS {
+            let mut url = Url::parse(C::BASE_URL)
+                .unwrap()
+                .join("/browse.php")
+                .unwrap();
+            let sort = match filter(filters, "sort", "new") {
+                "popular" => "chapters_en",
+                "oldest" => "oldest",
+                _ => "new",
+            };
+            url.query_pairs_mut()
+                .append_pair("q", query)
+                .append_pair("sort", sort)
+                .append_pair("page", &page.max(1).to_string());
+            let (doc, _) = self.document(url.as_str())?;
+            let mut result =
+                Self::parse_cards_from(&doc, "article.row .row__title a[href^='/novel/']")?;
+            result.has_next_page = doc.select(&selector("a[href*='page=']")?).any(|n| {
+                n.value()
+                    .attr("href")
+                    .and_then(|p| Url::parse(C::BASE_URL).ok()?.join(p).ok())
+                    .is_some_and(|u| {
+                        u.query_pairs()
+                            .any(|(k, v)| k == "page" && v == (page + 1).to_string())
+                    })
+            });
+            return Ok(result);
+        }
         let mut url = Url::parse(&format!("{}/search.php", C::BASE_URL.trim_end_matches('/')))
             .map_err(|error| Error::new(error.to_string()))?;
         {
@@ -389,8 +435,8 @@ impl<C: Config> Source<C> {
                 continue;
             }
             let image_node = anchor.select(&image).next();
-            let name = image_node
-                .and_then(|node| attr(node, "alt"))
+            let name = (C::RAW_DOWNLOADS.then(|| html::text(anchor)))
+                .or_else(|| image_node.and_then(|node| attr(node, "alt")))
                 .or_else(|| anchor.select(&title).next().map(html::text))
                 .map(|value| normalize_space(&value))
                 .filter(|value| !value.is_empty())
@@ -552,7 +598,7 @@ impl<C: Config> Source<C> {
             };
             let url = absolute_url(page_url, &src)?;
             blocks.push(NovelContentBlock::Image {
-                image: image_request(&url, page_url),
+                image: chapter_image_request(&url, page_url)?,
                 alt: attr(image, "alt"),
             });
         }
@@ -599,7 +645,11 @@ impl<C: Config> NovelSource for Source<C> {
         if page > 1 {
             return Ok(Paged::default());
         }
-        self.latest_updates()
+        if C::RAW_DOWNLOADS {
+            self.browse(page, "", &json!({"sort":"new"}))
+        } else {
+            self.latest_updates()
+        }
     }
 
     fn search(&mut self, query: &str, page: u32, filters: &Value) -> Result<Paged<CatalogItem>> {
@@ -1109,6 +1159,25 @@ fn select(id: &str, name: &str, options: &[(&str, &str)], default_index: u32) ->
             .collect(),
         default_index,
     }
+}
+
+fn chapter_image_request(url: &str, referer: &str) -> Result<ImageRequest> {
+    let parsed = Url::parse(url).map_err(|_| Error::new("Invalid chapter image URL"))?;
+    // Signed chapter illustrations need no reader cookies or referring URL.
+    if parsed
+        .host_str()
+        .is_some_and(|h| h.ends_with(".r2.cloudflarestorage.com"))
+    {
+        if parsed.scheme() != "https"
+            || !parsed
+                .path()
+                .starts_with("/fnp-mobile-offline/offline/web-v1/objects/")
+        {
+            return Err(Error::new("Unexpected illustration address"));
+        }
+        return Ok(ImageRequest::get(url));
+    }
+    Ok(image_request(url, referer))
 }
 
 fn image_request(url: &str, referer: &str) -> ImageRequest {

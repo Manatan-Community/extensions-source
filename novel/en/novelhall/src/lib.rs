@@ -74,10 +74,10 @@ impl NovelHall {
                 Some(item)
             })
             .collect();
-        let has_next = doc
-            .select(&selector(".page-nav a[rel=next]")?)
-            .next()
-            .is_some();
+        let has_next = doc.select(&selector(".page-nav a[href]")?).any(|a| {
+            a.value().attr("rel") == Some("next")
+                || html::text(a).trim().eq_ignore_ascii_case("next page")
+        });
         Ok(Paged::new(entries, has_next))
     }
 }
@@ -85,8 +85,8 @@ impl NovelHall {
 impl NovelSource for NovelHall {
     fn popular(&mut self, page: u32) -> Result<Paged<CatalogItem>> {
         self.catalog(
-            &format!("{BASE}/all2022-{}.html", page.max(1)),
-            "li.btm a[href]",
+            &format!("{BASE}/all/{}/?sort=views", page.max(1)),
+            "h2.novel-card-title a[href], li.btm a[href]",
         )
     }
 
@@ -96,7 +96,7 @@ impl NovelSource for NovelHall {
         }
         self.catalog(
             &format!("{BASE}/lastupdate.html"),
-            ".section3 td.w70 > a[href]",
+            "h2.novel-card-title a[href], .section3 td.w70 > a[href]",
         )
     }
 
@@ -107,12 +107,12 @@ impl NovelSource for NovelHall {
         if page > 1 {
             return Ok(Paged::new(Vec::new(), false));
         }
-        let mut url = Url::parse(BASE).unwrap().join("/index.php").unwrap();
-        url.query_pairs_mut()
-            .append_pair("s", "so")
-            .append_pair("module", "book")
-            .append_pair("keyword", query.trim());
-        self.catalog(url.as_str(), ".section3 tr > td:nth-child(2) > a[href]")
+        let mut url = Url::parse(BASE).unwrap().join("/search").unwrap();
+        url.query_pairs_mut().append_pair("q", query.trim());
+        self.catalog(
+            url.as_str(),
+            "h2.novel-card-title a[href], .section3 tr > td:nth-child(2) > a[href]",
+        )
     }
 
     fn details(&mut self, mut item: CatalogItem) -> Result<CatalogItem> {
@@ -164,25 +164,55 @@ impl NovelSource for NovelHall {
             book_link(&item.key).ok_or_else(|| Error::new("Invalid NovelHall book URL"))?;
         let doc = self.document(&book)?;
         let mut seen = BTreeSet::new();
-        let mut chapters: Vec<_> = doc
-            .select(&selector("#morelist li > a[href]")?)
-            .filter_map(|link| {
-                let (parent, Some(url)) = book_link(link.value().attr("href")?)? else {
-                    return None;
-                };
-                let title = normalize_space(&html::text(link));
-                if parent != book || title.is_empty() || !seen.insert(url.clone()) {
-                    return None;
-                }
-                Some(NovelChapter {
-                    key: url.clone(),
-                    chapter_number: number(&title),
-                    title: Some(title),
-                    url: Some(url),
-                    ..Default::default()
-                })
-            })
-            .collect();
+        let mut chapters = Vec::new();
+        let mut ranges = vec![book.clone()];
+        for link in doc.select(&selector("a.catalog-range-btn[href]")?) {
+            let Some(href) = link.value().attr("href") else {
+                continue;
+            };
+            let Some(path) = Url::parse(&book).unwrap().join(href).ok() else {
+                continue;
+            };
+            if path
+                .as_str()
+                .strip_prefix(&format!("{book}chapters/"))
+                .and_then(|n| n.trim_end_matches('/').parse::<u32>().ok())
+                .is_some()
+                && !ranges.contains(&path.to_string())
+            {
+                ranges.push(path.to_string());
+            }
+        }
+        for (idx, range) in ranges.iter().enumerate() {
+            let extra;
+            let page = if idx == 0 {
+                &doc
+            } else {
+                extra = self.document(range)?;
+                &extra
+            };
+            chapters.extend(
+                page.select(&selector(
+                    "#morelist li > a[href], .book-catalog .chapter-li a[href]",
+                )?)
+                .filter_map(|link| {
+                    let (parent, Some(url)) = book_link(link.value().attr("href")?)? else {
+                        return None;
+                    };
+                    let title = normalize_space(&html::text(link));
+                    if parent != book || title.is_empty() || !seen.insert(url.clone()) {
+                        return None;
+                    }
+                    Some(NovelChapter {
+                        key: url.clone(),
+                        chapter_number: number(&title),
+                        title: Some(title),
+                        url: Some(url),
+                        ..Default::default()
+                    })
+                }),
+            );
+        }
         if chapters.is_empty() {
             return Err(Error::new("NovelHall chapter list is unavailable"));
         }
